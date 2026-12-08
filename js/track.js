@@ -6,6 +6,22 @@ const SPACING = 4;          // centreline sample spacing in metres
 const CURB_CURV = 0.010;    // 1/R above which we paint kerbing on the inside
 const LINE_MARGIN = 1.5;    // how far the racing line stays off the white line
 
+// --- racing line ------------------------------------------------------------
+// 1/R above which a stretch of track is a corner rather than a kink. 0.0028 is
+// R≈355 m: Monza's Curva Grande counts, a motorway-radius bend on a straight
+// does not, so the line stays quiet where there is nothing to do.
+const CORNER_CURV = 0.0028;
+// Curvature at which a corner is driven at the full usable width (R≈167 m, so
+// Copse and anything tighter). Gentler corners scale their width down from here.
+const CORNER_FULL = 0.006;
+// How far past the geometric apex the aiming point is pushed, as a fraction of
+// the apex→exit run. A late apex costs entry speed and buys exit speed, which
+// is the trade a real line makes, and it stops compound corners being cut.
+const LATE_APEX = 0.32;
+const LINE_SUB = 3;         // render samples per centreline sample (~1.3 m)
+const LINE_HALF_W = 0.45;   // ribbon half-width in metres
+const LINE_Y = 0.09;        // ribbon height above the road (kerbs sit at 0.06)
+
 // Terrain beside the circuit: [metres outside the barrier, blend toward the local
 // landscape, blend on down to the distant ground plane]. Distances are scaled down
 // per sample where a neighbouring part of the lap is close.
@@ -94,6 +110,20 @@ function mergeGeoms(list) {
   return out;
 }
 
+// Longitudinal acceleration -> colour, as a fraction of full braking. Amber is
+// the hinge: clearly on the throttle ramps to green, clearly braking ramps to
+// red, and the band between them stays amber so a coasting stretch does not
+// flicker. Holding flat out at terminal speed is a≈0 but still green, which is
+// why the green threshold sits just below zero rather than above it.
+function actionColor(a, out) {
+  const t = a / P.brakeAccel;
+  const g = THREE.MathUtils.clamp((t + 0.06) / 0.08, 0, 1);
+  const r = THREE.MathUtils.clamp((-t - 0.06) / 0.24, 0, 1);
+  const c = r > 0 ? LINE_RED : LINE_GREEN;
+  const f = r > 0 ? r : g;
+  for (let i = 0; i < 3; i++) out[i] = LINE_AMBER[i] + (c[i] - LINE_AMBER[i]) * f;
+}
+
 // --- track ------------------------------------------------------------------
 
 export class Track {
@@ -119,6 +149,16 @@ export class Track {
     this.direction = wantCW ? 'cw' : 'ccw';
     const ctrl = def.points.map(p => new THREE.Vector3(p[0] * sc * mx, p[1] * ys, p[2] * sc));
     const curve = new THREE.CatmullRomCurve3(ctrl, true, 'centripetal', 0.5);
+    // getSpacedPoints walks an arc-length table that defaults to 200 entries for
+    // the WHOLE lap - about 17 m apart on a circuit this long - and interpolates
+    // linearly inside each one. Sampling "evenly" off that gave steps anywhere
+    // from 0.4 m to 13.6 m, so SPACING was a fiction: curvature, lap distance and
+    // the AI's lookahead were all computed against a spacing the samples did not
+    // have, and where the centreline crawled, the offset racing line folded back
+    // through itself. One table entry per metre makes the spacing real.
+    const rough = curve.getLength();
+    curve.arcLengthDivisions = Math.max(1000, Math.round(rough));
+    curve.updateArcLengths();
     const n = Math.max(64, Math.round(curve.getLength() / SPACING));
 
     this.pos = curve.getSpacedPoints(n);
@@ -140,7 +180,10 @@ export class Track {
       this.dist[i] = this.length;
       this.length += this.pos[i].distanceTo(this.pos[(i + 1) % this.n]);
     }
-    // signed curvature (positive = turning right) from heading change over 4 samples
+    // Signed curvature from the heading change over 4 samples. NEGATIVE is a
+    // right-hander: `right` is the driver's right (world -x when driving +z), so
+    // turning that way rotates the tangent the negative way round. A clockwise
+    // lap integrates to -2*pi, which is the check in test-track.mjs.
     for (let i = 0; i < this.n; i++) {
       const a = this.tan[(i - 2 + this.n) % this.n], b = this.tan[(i + 2) % this.n];
       const cross = a.x * b.z - a.z * b.x;
@@ -167,37 +210,193 @@ export class Track {
     this.buildMeshes();
   }
 
-  // Relaxation: repeatedly pull each racing-line point toward the midpoint of its
-  // neighbours (projected onto the local track normal), clamped inside the track.
+  // A driven line, not a geometric one. Minimising curvature over the whole lap
+  // - which is what a pure relaxation does - gives the flattest arc through each
+  // corner: it apexes early and pins itself to the outside edge for long
+  // stretches of straight, because the widest possible arc is always flatter.
+  // Instead: find the corners, lay entry/apex/exit control points across the
+  // full usable width with the apex deliberately late, interpolate smoothly
+  // between them, then relax *gently* to round the joins without dragging the
+  // apexes back to the geometric line.
   buildRacingLine() {
     const n = this.n;
-    const off = new Float32Array(n);
     const maxOff = Math.max(0.5, this.halfWidth - LINE_MARGIN);
+
+    // Curvature off a 16 m stencil is noisy enough that a single sample can
+    // invent a corner; a triangular blur over ±24 m settles it.
+    const k = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      let s = 0, w = 0;
+      for (let d = -6; d <= 6; d++) { const g = 7 - Math.abs(d); s += this.curv[(i + d + n) % n] * g; w += g; }
+      k[i] = s / w;
+    }
+
+    // Walk from a sample that is definitely straight, so no corner is split
+    // across the seam and every corner is seen whole.
+    let s0 = 0;
+    while (s0 < n && Math.abs(k[s0]) > CORNER_CURV) s0++;
+    if (s0 >= n) s0 = 0;                        // continuously curved (an oval)
+    const K = (t) => k[(s0 + ((t % n) + n)) % n];
+
+    const corners = [];
+    for (let t = 0; t < n;) {
+      if (Math.abs(K(t)) <= CORNER_CURV) { t++; continue; }
+      const sign = Math.sign(K(t));
+      let e = t;
+      while (e + 1 < n && Math.abs(K(e + 1)) > CORNER_CURV && Math.sign(K(e + 1)) === sign) e++;
+      // curvature is negative for a right-hander, so the inside of the corner is
+      // the offset direction opposite its sign
+      const inward = -sign;
+      if (e - t >= 2) {
+        // Geometric apex = the curvature centroid, which stays sane through a
+        // double apex where a bare peak would jump between the two lobes.
+        let num = 0, den = 0, peak = 0;
+        for (let q = t; q <= e; q++) {
+          const w = Math.abs(K(q));
+          num += q * w; den += w; peak = Math.max(peak, w);
+        }
+        const geo = den > 1e-6 ? num / den : (t + e) / 2;
+        const apex = Math.min(e - 1, Math.max(t + 1, Math.round(geo + (e - geo) * LATE_APEX)));
+        corners.push({
+          from: t, apex, to: e, inward,
+          sev: THREE.MathUtils.clamp(peak / CORNER_FULL, 0.4, 1),
+        });
+      }
+      t = e + 1;
+    }
+    this.corners = corners.length;
+
+    // Control points, in walk coordinates: outside on entry, inside at the late
+    // apex, back out on exit. `sev` keeps a gentle kink from swinging the full
+    // width for no reason.
+    const off = new Float32Array(n);
+    if (corners.length) {
+      // Reach out into the straight either side. A real line is already wide
+      // well before turn-in and stays wide well past the exit; anchoring the
+      // wide points at the corner's own edges crams the whole swing inside the
+      // corner, which pinches the apex into an arc tighter than the corner it
+      // is supposed to be opening up. The reach is the room needed to cross the
+      // track at the slew limit, capped at what the neighbouring corners leave.
+      const A = corners.length;
+      for (let a = 0; a < A; a++) {
+        const c = corners[a];
+        const prev = corners[(a - 1 + A) % A], next = corners[(a + 1) % A];
+        let gapB = c.from - prev.to, gapA = next.from - c.to;
+        if (gapB <= 0) gapB += n;
+        if (gapA <= 0) gapA += n;
+        const reach = Math.round(2 * maxOff * c.sev / (SPACING * 0.09));
+        c.lead = Math.max(2, Math.min(reach, Math.floor(gapB * 0.45)));
+        c.trail = Math.max(2, Math.min(reach, Math.floor(gapA * 0.45)));
+      }
+      // keep every anchor inside the walk, so the list stays strictly increasing
+      corners[0].lead = Math.min(corners[0].lead, corners[0].from);
+      corners[A - 1].trail = Math.min(corners[A - 1].trail, n - 1 - corners[A - 1].to);
+
+      const anchors = [];
+      for (const c of corners) {
+        anchors.push([c.from - c.lead, -c.inward * maxOff * c.sev * 0.9]);
+        anchors.push([c.apex, c.inward * maxOff * c.sev]);
+        anchors.push([c.to + c.trail, -c.inward * maxOff * c.sev]);
+      }
+      // Smoothstep between consecutive anchors. The final segment wraps past the
+      // seam, so every sample on the lap is written exactly once.
+      const m = anchors.length;
+      for (let a = 0; a < m; a++) {
+        const [ia, va] = anchors[a];
+        const nx = anchors[(a + 1) % m];
+        const ib = a + 1 === m ? nx[0] + n : nx[0];
+        const span = Math.max(1, ib - ia);
+        for (let q = 0; q < span; q++) {
+          const f = q / span;
+          off[(s0 + ia + q) % n] = va + (nx[1] - va) * f * f * (3 - 2 * f);
+        }
+      }
+    }
+
+    // Cap on the radius the LINE ends up with. An apex `off` metres inside an
+    // arc of radius R runs at R - off, so as off approaches R the line collapses
+    // to a point and then folds back through itself; hold it at MIN_R or better.
+    // Monaco's Fairmont is about R9 at the centreline and is the tightest thing
+    // on the calendar, so a line tighter than that is always this construction
+    // over-reaching rather than a real corner.
+    const MIN_R = 8;
+    const cap = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const kk = Math.max(Math.abs(k[i]), Math.abs(this.curv[i]));
+      cap[i] = kk > 1e-5 ? Math.min(maxOff, Math.max(0.8, 1 / kk - MIN_R)) : maxOff;
+    }
+    // Smooth it, only ever downhill from the neighbours. A hard per-sample bound
+    // that jumps about is itself a kink source - clamping against it puts a step
+    // straight into the offset - so hold the cap to a gentle slope and let it
+    // taper into each hairpin instead of stepping at it.
+    const cs = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      let m = cap[i];
+      for (let d = -8; d <= 8; d++) m = Math.min(m, cap[(i + d + n) % n] + Math.abs(d) * 0.25);
+      cs[i] = m;
+    }
+    cap.set(cs);
+    // +off is the inside of a right-hander (k < 0), -off the inside of a left
+    const hold = (i, v) => THREE.MathUtils.clamp(
+      v, -(k[i] > 0 ? cap[i] : maxOff), k[i] < 0 ? cap[i] : maxOff);
+    for (let i = 0; i < n; i++) off[i] = hold(i, off[i]);
+
+    // Rate-limit the lateral movement. Two corners can meet with no straight
+    // between them - every chicane on the calendar - which puts anchors a full
+    // track width apart a single 4 m sample from each other. A car cannot change
+    // line faster than roughly 5° off the centreline direction, so neither can
+    // this; over a corner's worth of samples there is still ample room to reach
+    // the apex. The budget shrinks where the centreline is already turning hard,
+    // because crossing the track adds curvature on top of the corner's own.
+    const slew = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const kk = Math.max(Math.abs(k[i]), Math.abs(this.curv[i]));
+      slew[i] = SPACING * 0.09 * THREE.MathUtils.clamp(1 - kk / 0.09, 0.3, 1);
+    }
+    for (let pass = 0; pass < 4; pass++) {
+      for (let i = 0; i < n; i++) {
+        const h = (i - 1 + n) % n, s = Math.min(slew[i], slew[h]);
+        off[i] = hold(i, THREE.MathUtils.clamp(off[i], off[h] - s, off[h] + s));
+      }
+      for (let i = n - 1; i >= 0; i--) {
+        const j = (i + 1) % n, s = Math.min(slew[i], slew[j]);
+        off[i] = hold(i, THREE.MathUtils.clamp(off[i], off[j] - s, off[j] + s));
+      }
+    }
+
     const p = (i) => {
       const j = ((i % n) + n) % n;
       return new THREE.Vector3().copy(this.pos[j]).addScaledVector(this.right[j], off[j]);
     };
-    // Multi-scale relaxation. A single fine stencil propagates information only
-    // ~k samples per sweep, so on a full-length circuit (Spa is 1748 samples) it
-    // never converges and leaves kinks in the line - a 2.5 m radius on a straight.
-    // Coarse sweeps settle the broad shape, fine sweeps sharpen the apexes.
-    for (const [k, iters] of [[40, 60], [20, 70], [10, 90], [5, 120], [3, 120]]) {
+
+    // Relaxation ANCHORED to the structure above. A free curvature relaxation is
+    // what the old line used, and minimising curvature over a closed lap has a
+    // single fixed point: run it to convergence and the answer stops depending
+    // on where you started, so the corners get erased and you converge on the
+    // flattest-arc geometric line - saturated against the width clamp, sitting
+    // on the outside kerb for half a lap. Blending each sweep's curvature-
+    // minimising target back toward `aim` keeps the apexes while still letting
+    // curvature smooth the transitions, which is what stops a smoothstep offset
+    // profile pinching the apex (apex curvature = the corner's own, plus the
+    // second derivative of the offset).
+    const aim = off.slice();
+    const W = 0.55;
+    for (const [span, iters] of [[16, 25], [8, 30], [4, 30]]) {
       for (let it = 0; it < iters; it++) {
         for (let i = 0; i < n; i++) {
-          const mid = p(i - k).add(p(i + k)).multiplyScalar(0.5);
+          const mid = p(i - span).add(p(i + span)).multiplyScalar(0.5);
           const d = mid.sub(this.pos[i]).dot(this.right[i]);
-          off[i] = THREE.MathUtils.clamp(off[i] + (d - off[i]) * 0.35, -maxOff, maxOff);
+          off[i] = hold(i, off[i] + (d + (aim[i] - d) * W - off[i]) * 0.25);
         }
       }
     }
-    // final light smoothing so no single sample can kink the line
     const sm = new Float32Array(n);
     for (let i = 0; i < n; i++) {
-      let a = 0;
-      for (let d = -2; d <= 2; d++) a += off[(i + d + n) % n];
-      sm[i] = a / 5;
+      let a = 0, w = 0;
+      for (let d = -4; d <= 4; d++) { const g = 5 - Math.abs(d); a += off[(i + d + n) % n] * g; w += g; }
+      sm[i] = a / w;
     }
-    off.set(sm);
+    for (let i = 0; i < n; i++) off[i] = hold(i, sm[i]);
 
     this.lineOffset = off;
     this.line = [];
@@ -249,6 +448,25 @@ export class Track {
       this.group.add(ribbon(ringAt(r + 1, -1), ringAt(r, -1), shade, 0));
       this.group.add(ribbon(ringAt(r, 1), ringAt(r + 1, 1), shade, 0));
     }
+
+    // Runoff: the shoulder between the white line and the barrier. Nothing was
+    // ever built here - the asphalt stopped at ±halfWidth and the apron only
+    // started at the barrier - so you looked straight through the shoulder to
+    // whatever was behind it: a 16 m hole each side at Silverstone, a narrow
+    // slit at Monaco. The outer edge sits at terrainY(0) so it meets the barrier
+    // foot and the apron beyond it with no seam.
+    const runoff = (side) => {
+      const a = [], b = [];
+      for (let i = 0; i < n; i++) {
+        const p = this.pos[i], r = this.right[i];
+        a.push(new THREE.Vector3().copy(p).addScaledVector(r, side * hw));
+        b.push(new THREE.Vector3().copy(p).addScaledVector(r, side * this.wallDist).setY(this.terrainY(0, i)));
+      }
+      const m = side < 0 ? ribbon(b, a, this.def.hue, 0) : ribbon(a, b, this.def.hue, 0);
+      m.name = 'runoff';
+      return m;
+    };
+    this.group.add(runoff(-1)); this.group.add(runoff(1));
     this.group.add(ribbon(inner, outer, 0x53585e, 0.02));   // asphalt
 
     const edgeLine = (side) => {
@@ -275,21 +493,75 @@ export class Track {
     };
     this.group.add(rail(wallL, -1)); this.group.add(rail(wallR, 1));
 
-    // Racing line overlay. Vertex-coloured so it can react to the driver's speed the
-    // way the F1 games do: green = room to accelerate, red = brake, amber = hold.
+    this.buildLineRibbon();
+  }
+
+  // Racing line overlay, resampled off a Catmull-Rom through the baked line.
+  // At the centreline's own 4 m spacing a Monaco hairpin (R≈12 m) turns ~19° per
+  // segment and the ribbon reads as a chain of flat facets; at ~1.3 m it reads
+  // as a curve. Sampling by curve parameter rather than by arc length keeps
+  // every render vertex mapped to a known centreline index, which is what lets
+  // the colour pass index straight into the baked speed profile.
+  buildLineRibbon() {
+    const n = this.n, M = n * LINE_SUB;
+    const curve = new THREE.CatmullRomCurve3(this.line, true, 'centripetal', 0.5);
+    const pts = [];
+    for (let q = 0; q < M; q++) pts.push(curve.getPoint(q / M));
+
+    // lap distance at each render sample, so the colour pass knows how far ahead
+    // of the driver it is
+    this.lineProg = new Float32Array(M);
+    for (let q = 0; q < M; q++) {
+      const u = q / LINE_SUB, i = Math.floor(u) % n, f = u - Math.floor(u);
+      const j = (i + 1) % n, d0 = this.dist[i];
+      const seg = (j === 0 ? this.length : this.dist[j]) - d0;
+      this.lineProg[q] = this.lapProgress(d0 + seg * f);
+    }
+
+    // The strip is laid on the line's OWN normal. Offsetting along the
+    // centreline normal - which is what this used to do - skews and stretches it
+    // through corners, exactly where the two disagree most.
     const a = [], b = [];
-    for (let i = 0; i < n; i++) {
-      const r = this.right[i], p = this.line[i];
-      a.push(new THREE.Vector3(p.x, p.y + 0.12, p.z).addScaledVector(r, -0.42));
-      b.push(new THREE.Vector3(p.x, p.y + 0.12, p.z).addScaledVector(r, 0.42));
+    const t = new THREE.Vector3(), nrm = new THREE.Vector3();
+    for (let q = 0; q < M; q++) {
+      const p = pts[q];
+      t.subVectors(pts[(q + 1) % M], pts[(q - 1 + M) % M]).setY(0).normalize();
+      nrm.crossVectors(t, UP).normalize().multiplyScalar(LINE_HALF_W);
+      a.push(new THREE.Vector3(p.x - nrm.x, p.y + LINE_Y, p.z - nrm.z));
+      b.push(new THREE.Vector3(p.x + nrm.x, p.y + LINE_Y, p.z + nrm.z));
     }
     const geo = ribbonGeom(a, b, 0, true);
-    geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(n * 2 * 3), 3));
-    this.racingLineMesh = new THREE.Mesh(geo,
-      new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.82 }));
+    const col = new THREE.BufferAttribute(new Float32Array(M * 2 * 3), 3);
+    col.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('color', col);
+    this.racingLineMesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+      vertexColors: true, transparent: true, opacity: 0.85, depthWrite: false,
+    }));
     this.racingLineMesh.renderOrder = 2;
     this.group.add(this.racingLineMesh);
+    this.bakeLineAction();
     this.updateRacingLine(0, 0);
+  }
+
+  // What the line asks of you at every point, baked once per track: the
+  // longitudinal acceleration the speed profile implies there. Negative means
+  // you should be braking, and since the profile's braking zones are solved
+  // backwards from each corner they start well before the corner geometry does -
+  // so red lands where you have to act, not where the corner happens to begin.
+  bakeLineAction() {
+    const n = this.n;
+    const acc = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const ds = this.line[i].distanceTo(this.line[j]);
+      acc[i] = ds > 1e-4 ? this.lineSpeed[i] * (this.lineSpeed[j] - this.lineSpeed[i]) / ds : 0;
+    }
+    this.lineAccel = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      let s = 0;
+      for (let d = -2; d <= 2; d++) s += acc[(i + d + n) % n];
+      this.lineAccel[i] = s / 5;   // ramp the colour instead of banding it
+    }
   }
 
   buildKerbs() {
@@ -452,7 +724,9 @@ export class Track {
   // Piecewise linear over TERRAIN so the rendered ribbons and the props standing
   // on them agree exactly.
   terrainY(clear, i) {
-    const base = this.pos[i].y - 0.4;
+    // -0.15 is the barrier foot (see wallL/wallR), so the runoff strip, the
+    // apron and the bottom of the wall all land on exactly the same height.
+    const base = this.pos[i].y - 0.15;
     if (clear <= 0) return base;
     const land = this.land[i];
     const k = this.reach[i] / TERRAIN_MAX;
@@ -493,24 +767,38 @@ export class Track {
     this.lineSpeed = v;
   }
 
-  // Recolour the line for the driver's current speed and position.
+  // Recolour for the driver's current speed. The baked action colour is the
+  // base - it already puts red in the braking zone ahead of every corner
+  // regardless of what the driver is doing - and on top of that anything being
+  // arrived at too fast is forced red, so the line also reacts to being
+  // overdriven instead of only describing the track.
+  //
+  // ponytail: recolours the whole ribbon each frame (~31k floats on Spa). The
+  // override can only ever reach one braking distance ahead, so if this shows
+  // up on a profile, narrow it to that window with col.addUpdateRange().
   updateRacingLine(lapDist, speed) {
-    if (!this.racingLineMesh || !this.racingLineMesh.visible) return;
-    const n = this.n, step = this.length / n;
+    const mesh = this.racingLineMesh;
+    if (!mesh || !mesh.visible) return;
+    const n = this.n, M = this.lineProg.length;
     const brake = P.brakeAccel * 0.85;
-    const col = this.racingLineMesh.geometry.attributes.color;
-    const arr = col.array;
-    const i0 = this.indexAtLapDist(lapDist);
-    for (let k = 0; k < n; k++) {
-      const i = (i0 + k) % n;
-      const allow = this.lineSpeed[i];
-      // vMax = the fastest you could be travelling right now and still make that
-      // point. Red once you are past it (brake), amber where the corner itself
-      // will not take much more than you are already doing, green elsewhere.
-      const vMax = Math.sqrt(allow * allow + 2 * brake * k * step);
-      const c = speed > vMax + 0.5 ? LINE_RED
-        : (speed > allow - 2.5 || speed > vMax - 4) ? LINE_AMBER : LINE_GREEN;
-      const o = i * 6;
+    const col = mesh.geometry.attributes.color, arr = col.array;
+    const c = [0, 0, 0];
+    for (let q = 0; q < M; q++) {
+      const i = Math.floor(q / LINE_SUB) % n;
+      actionColor(this.lineAccel[i], c);
+      let d = this.lineProg[q] - lapDist;
+      if (d < 0) d += this.length;
+      // vMax = the fastest you could be going right now and still make that
+      // point. Past it, you are late on the brakes.
+      if (d < 260) {
+        const allow = this.lineSpeed[i];
+        const vMax = Math.sqrt(allow * allow + 2 * brake * d);
+        if (speed > vMax) {
+          const f = Math.min(1, (speed - vMax) / 6);
+          for (let t = 0; t < 3; t++) c[t] += (LINE_RED[t] - c[t]) * f;
+        }
+      }
+      const o = q * 6;
       arr[o] = arr[o + 3] = c[0];
       arr[o + 1] = arr[o + 4] = c[1];
       arr[o + 2] = arr[o + 5] = c[2];

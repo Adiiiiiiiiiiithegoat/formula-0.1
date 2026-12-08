@@ -9,8 +9,8 @@
 - [x] Speed-reactive racing line and live minimap
 
 ## Racing line rework
-- [ ] Finish and commit the driven racing line and runoff shoulder in js/track.js (uncommitted)
-- [ ] Commit test-track.mjs once the geometry check passes on all seven circuits
+- [x] Finish and commit the driven racing line and runoff shoulder in js/track.js (uncommitted)
+- [x] Commit test-track.mjs once the geometry check passes on all seven circuits
 - [ ] Re-check the README's Hard AI lap times after the centreline spacing fix
 
 ## Release
