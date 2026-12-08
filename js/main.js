@@ -39,6 +39,28 @@ addEventListener('keyup', (e) => {
 });
 addEventListener('blur', () => { input.up = input.down = input.left = input.right = false; });
 
+// Gamepad (PS4/PS5/Xbox via the browser's standard mapping): R2 throttle,
+// L2 brake, left stick steer, Triangle reset, Options pause. Polled per frame.
+// ponytail: driving only - menus still need mouse/keyboard.
+let padPrev = [];
+function pollPad() {
+  input.pad = null;
+  const gp = [...(navigator.getGamepads?.() || [])].find(g => g && g.mapping === 'standard');
+  if (!gp) return;
+  const b = gp.buttons, x = gp.axes[0] || 0;
+  const dz = 0.08;   // stick deadzone: worn pads drift
+  const sx = Math.abs(x) < dz ? 0 : Math.sign(x) * ((Math.abs(x) - dz) / (1 - dz)) ** 1.5;
+  input.pad = {
+    throttle: Math.max(b[7]?.value || 0, b[0]?.pressed ? 1 : 0),  // R2 or Cross
+    brake: Math.max(b[6]?.value || 0, b[2]?.pressed ? 1 : 0),     // L2 or Square
+    steer: sx,
+  };
+  const edge = (i) => b[i]?.pressed && !padPrev[i];
+  if (edge(9)) togglePause();
+  if (edge(3) && app.session) input.reset = true;
+  padPrev = b.map(v => v.pressed);
+}
+
 // -------------------------------------------------------------------- app --
 const ui = new UI();
 const audio = new AudioEngine(store.settings);
@@ -290,6 +312,7 @@ function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
 
+  pollPad();
   if (app.session) {
     app.session.update(dt, input);
     input.reset = false;

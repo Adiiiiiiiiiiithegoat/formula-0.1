@@ -200,10 +200,12 @@ export class Session {
 
   mapInput(raw, frozen) {
     if (frozen) return { throttle: 0, brake: 1, steer: 0 };
+    const keys = (raw.right ? 1 : 0) - (raw.left ? 1 : 0);
+    const pad = raw.pad;
     return {
-      throttle: raw.up ? 1 : 0,
-      brake: raw.down ? 1 : 0,
-      steer: (raw.right ? 1 : 0) - (raw.left ? 1 : 0),
+      throttle: Math.max(raw.up ? 1 : 0, pad?.throttle || 0),
+      brake: Math.max(raw.down ? 1 : 0, pad?.brake || 0),
+      steer: keys || pad?.steer || 0,
     };
   }
 
