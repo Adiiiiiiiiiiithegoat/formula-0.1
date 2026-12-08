@@ -119,6 +119,8 @@ export const TRACKS = [
     sky: 0x9db8cc, ground: 0x4a7a3a, hue: 0x35682c,
     start: 0,
     blurb: 'Long lap through the Ardennes. Eau Rouge-Raidillon, the Kemmel blast and Pouhon.',
+    // Eau Rouge / Raidillon: SRTM gives ~12% peak; the real climb is ~17-18%
+    climbs: [[930, 1160]],
     points: [
       [257.7,50.7,1060.4],[371.2,55.5,1258.2],[372.6,55.4,1267.1],[368.1,55.3,1274.7],[357.1,55.1,1279.1],[345.5,54.8,1275.9],
       [308,53.5,1257.1],[216,49.2,1213],[172.6,46.7,1186.2],[126.8,43.6,1152.3],[87.7,40.8,1119.6],[55.1,38.1,1084.3],

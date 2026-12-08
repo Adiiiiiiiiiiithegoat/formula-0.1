@@ -19,7 +19,9 @@
 - [ ] Controller navigation in menus
 - [x] Real banking: Zandvoort Hugenholtz 19° and Arie Luyendijk 18°, in mesh and physics
 - [x] Car pitches and rolls with gradient and banking
-- [ ] Remaining terrain oddities (need specifics: which track, what looks wrong)
+- [x] Eau Rouge/Raidillon steepened to a real ~17% (SRTM flattened it to 12%)
+- [x] Chase camera follows the road height, so climbs and crests read properly
+- [ ] Any remaining terrain oddities (need specifics: which track, what looks wrong)
 - [x] F1-shaped physics: traction then power-limited accel, downforce braking and grip
 - [ ] Playtest the new handling; tune from feedback
 - [x] Auto-reset after 5 s driving the wrong way
@@ -29,7 +31,7 @@
 - [x] F1-style chevron dashes, coloured per frame from the car's speed
 - [x] Debug f01.place(lapMetres, kmh) and Node test incl. scripted lap on all 7 tracks
 - [x] Screenshot-check the five Spa scenarios
-- [ ] Switch the AI onto the new line (needs your OK)
+- [x] Switch the AI onto the new line (Hard now ~1% off real pole)
 
 ## Release
 - [x] Live on GitHub Pages with README, screenshots and licence credits

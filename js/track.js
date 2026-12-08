@@ -5,20 +5,6 @@ import { curvature, solveLine, speedLimits } from './racingLine.js';
 const UP = new THREE.Vector3(0, 1, 0);
 const SPACING = 4;          // centreline sample spacing in metres
 const CURB_CURV = 0.010;    // 1/R above which we paint kerbing on the inside
-const LINE_MARGIN = 1.5;    // how far the racing line stays off the white line
-
-// --- racing line ------------------------------------------------------------
-// 1/R above which a stretch of track is a corner rather than a kink. 0.0028 is
-// R≈355 m: Monza's Curva Grande counts, a motorway-radius bend on a straight
-// does not, so the line stays quiet where there is nothing to do.
-const CORNER_CURV = 0.0028;
-// Curvature at which a corner is driven at the full usable width (R≈167 m, so
-// Copse and anything tighter). Gentler corners scale their width down from here.
-const CORNER_FULL = 0.006;
-// How far past the geometric apex the aiming point is pushed, as a fraction of
-// the apex→exit run. A late apex costs entry speed and buys exit speed, which
-// is the trade a real line makes, and it stops compound corners being cut.
-const LATE_APEX = 0.32;
 // Driven racing line (racingLine.js) and its F1-style dash overlay.
 const DL_SUB = 2;           // solver samples per centreline sample (2 m)
 const DASH_EVERY = 4;       // metres between dashes
@@ -145,6 +131,23 @@ export class Track {
     const mx = ((-area > 0) === wantCW) ? -1 : 1;
     this.direction = wantCW ? 'cw' : 'ccw';
     const ctrl = def.points.map(p => new THREE.Vector3(p[0] * sc * mx, p[1] * ys, p[2] * sc));
+    // Hand corrections where SRTM's 30 m grid flattens a famous climb: between
+    // [from, to] lap metres the height is reshaped onto a smootherstep between
+    // the surveyed end heights - same total climb, real peak gradient.
+    if (def.climbs) {
+      // lap metres along the control polygon (node 0 is the start line)
+      const m = ctrl.length, d = new Float64Array(m);
+      for (let i = 1; i < m; i++) d[i] = d[i - 1] + Math.hypot(ctrl[i].x - ctrl[i - 1].x, ctrl[i].z - ctrl[i - 1].z);
+      const yAt = (x) => { let i = 1; while (i < m - 1 && d[i] < x) i++; const f = (x - d[i - 1]) / (d[i] - d[i - 1]); return ctrl[i - 1].y + (ctrl[i].y - ctrl[i - 1].y) * f; };
+      for (const [from, to] of def.climbs) {
+        const y0 = yAt(from), y1 = yAt(to);
+        for (let i = 0; i < m; i++) {
+          if (d[i] <= from || d[i] >= to) continue;
+          const t = (d[i] - from) / (to - from);
+          ctrl[i].y = y0 + (y1 - y0) * t * t * t * (t * (t * 6 - 15) + 10);
+        }
+      }
+    }
     const curve = new THREE.CatmullRomCurve3(ctrl, true, 'centripetal', 0.5);
     // getSpacedPoints walks an arc-length table that defaults to 200 entries for
     // the WHOLE lap - about 17 m apart on a circuit this long - and interpolates
@@ -204,222 +207,9 @@ export class Track {
     this.computeLandscape();
 
     this.computeTerrainReach();
-    this.buildRacingLine();      // the AI's path (unchanged)
-    this.buildDriveLine();       // the line shown to the driver
+    this.buildDriveLine();       // the racing line: shown to the driver, driven by the AI
     this.group = new THREE.Group();
     this.buildMeshes();
-  }
-
-  // A driven line, not a geometric one. Minimising curvature over the whole lap
-  // - which is what a pure relaxation does - gives the flattest arc through each
-  // corner: it apexes early and pins itself to the outside edge for long
-  // stretches of straight, because the widest possible arc is always flatter.
-  // Instead: find the corners, lay entry/apex/exit control points across the
-  // full usable width with the apex deliberately late, interpolate smoothly
-  // between them, then relax *gently* to round the joins without dragging the
-  // apexes back to the geometric line.
-  buildRacingLine() {
-    const n = this.n;
-    const maxOff = Math.max(0.5, this.halfWidth - LINE_MARGIN);
-
-    // Curvature off a 16 m stencil is noisy enough that a single sample can
-    // invent a corner; a triangular blur over ±24 m settles it.
-    const k = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      let s = 0, w = 0;
-      for (let d = -6; d <= 6; d++) { const g = 7 - Math.abs(d); s += this.curv[(i + d + n) % n] * g; w += g; }
-      k[i] = s / w;
-    }
-
-    // Walk from a sample that is definitely straight, so no corner is split
-    // across the seam and every corner is seen whole.
-    let s0 = 0;
-    while (s0 < n && Math.abs(k[s0]) > CORNER_CURV) s0++;
-    if (s0 >= n) s0 = 0;                        // continuously curved (an oval)
-    const K = (t) => k[(s0 + ((t % n) + n)) % n];
-
-    const corners = [];
-    for (let t = 0; t < n;) {
-      if (Math.abs(K(t)) <= CORNER_CURV) { t++; continue; }
-      const sign = Math.sign(K(t));
-      let e = t;
-      while (e + 1 < n && Math.abs(K(e + 1)) > CORNER_CURV && Math.sign(K(e + 1)) === sign) e++;
-      // curvature is negative for a right-hander, so the inside of the corner is
-      // the offset direction opposite its sign
-      const inward = -sign;
-      if (e - t >= 2) {
-        // Geometric apex = the curvature centroid, which stays sane through a
-        // double apex where a bare peak would jump between the two lobes.
-        let num = 0, den = 0, peak = 0;
-        for (let q = t; q <= e; q++) {
-          const w = Math.abs(K(q));
-          num += q * w; den += w; peak = Math.max(peak, w);
-        }
-        const geo = den > 1e-6 ? num / den : (t + e) / 2;
-        const apex = Math.min(e - 1, Math.max(t + 1, Math.round(geo + (e - geo) * LATE_APEX)));
-        corners.push({
-          from: t, apex, to: e, inward,
-          sev: THREE.MathUtils.clamp(peak / CORNER_FULL, 0.4, 1),
-        });
-      }
-      t = e + 1;
-    }
-    this.corners = corners.length;
-
-    // Control points, in walk coordinates: outside on entry, inside at the late
-    // apex, back out on exit. `sev` keeps a gentle kink from swinging the full
-    // width for no reason.
-    const off = new Float32Array(n);
-    if (corners.length) {
-      // Reach out into the straight either side. A real line is already wide
-      // well before turn-in and stays wide well past the exit; anchoring the
-      // wide points at the corner's own edges crams the whole swing inside the
-      // corner, which pinches the apex into an arc tighter than the corner it
-      // is supposed to be opening up. The reach is the room needed to cross the
-      // track at the slew limit, capped at what the neighbouring corners leave.
-      const A = corners.length;
-      for (let a = 0; a < A; a++) {
-        const c = corners[a];
-        const prev = corners[(a - 1 + A) % A], next = corners[(a + 1) % A];
-        let gapB = c.from - prev.to, gapA = next.from - c.to;
-        if (gapB <= 0) gapB += n;
-        if (gapA <= 0) gapA += n;
-        const reach = Math.round(2 * maxOff * c.sev / (SPACING * 0.09));
-        c.lead = Math.max(2, Math.min(reach, Math.floor(gapB * 0.45)));
-        c.trail = Math.max(2, Math.min(reach, Math.floor(gapA * 0.45)));
-      }
-      // keep every anchor inside the walk, so the list stays strictly increasing
-      corners[0].lead = Math.min(corners[0].lead, corners[0].from);
-      corners[A - 1].trail = Math.min(corners[A - 1].trail, n - 1 - corners[A - 1].to);
-
-      const anchors = [];
-      for (const c of corners) {
-        anchors.push([c.from - c.lead, -c.inward * maxOff * c.sev * 0.9]);
-        anchors.push([c.apex, c.inward * maxOff * c.sev]);
-        anchors.push([c.to + c.trail, -c.inward * maxOff * c.sev]);
-      }
-      // Smoothstep between consecutive anchors. The final segment wraps past the
-      // seam, so every sample on the lap is written exactly once.
-      const m = anchors.length;
-      for (let a = 0; a < m; a++) {
-        const [ia, va] = anchors[a];
-        const nx = anchors[(a + 1) % m];
-        const ib = a + 1 === m ? nx[0] + n : nx[0];
-        const span = Math.max(1, ib - ia);
-        for (let q = 0; q < span; q++) {
-          const f = q / span;
-          off[(s0 + ia + q) % n] = va + (nx[1] - va) * f * f * (3 - 2 * f);
-        }
-      }
-    }
-
-    // Cap on the radius the LINE ends up with. An apex `off` metres inside an
-    // arc of radius R runs at R - off, so as off approaches R the line collapses
-    // to a point and then folds back through itself; hold it at MIN_R or better.
-    // Monaco's Fairmont is about R9 at the centreline and is the tightest thing
-    // on the calendar, so a line tighter than that is always this construction
-    // over-reaching rather than a real corner.
-    const MIN_R = 8;
-    const cap = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      const kk = Math.max(Math.abs(k[i]), Math.abs(this.curv[i]));
-      cap[i] = kk > 1e-5 ? Math.min(maxOff, Math.max(0.8, 1 / kk - MIN_R)) : maxOff;
-    }
-    // Smooth it, only ever downhill from the neighbours. A hard per-sample bound
-    // that jumps about is itself a kink source - clamping against it puts a step
-    // straight into the offset - so hold the cap to a gentle slope and let it
-    // taper into each hairpin instead of stepping at it.
-    const cs = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      let m = cap[i];
-      for (let d = -8; d <= 8; d++) m = Math.min(m, cap[(i + d + n) % n] + Math.abs(d) * 0.25);
-      cs[i] = m;
-    }
-    cap.set(cs);
-    // +off is the inside of a right-hander (k < 0), -off the inside of a left
-    const hold = (i, v) => THREE.MathUtils.clamp(
-      v, -(k[i] > 0 ? cap[i] : maxOff), k[i] < 0 ? cap[i] : maxOff);
-    for (let i = 0; i < n; i++) off[i] = hold(i, off[i]);
-
-    // Rate-limit the lateral movement. Two corners can meet with no straight
-    // between them - every chicane on the calendar - which puts anchors a full
-    // track width apart a single 4 m sample from each other. A car cannot change
-    // line faster than roughly 5° off the centreline direction, so neither can
-    // this; over a corner's worth of samples there is still ample room to reach
-    // the apex. The budget shrinks where the centreline is already turning hard,
-    // because crossing the track adds curvature on top of the corner's own.
-    const slew = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      const kk = Math.max(Math.abs(k[i]), Math.abs(this.curv[i]));
-      slew[i] = SPACING * 0.09 * THREE.MathUtils.clamp(1 - kk / 0.09, 0.3, 1);
-    }
-    for (let pass = 0; pass < 4; pass++) {
-      for (let i = 0; i < n; i++) {
-        const h = (i - 1 + n) % n, s = Math.min(slew[i], slew[h]);
-        off[i] = hold(i, THREE.MathUtils.clamp(off[i], off[h] - s, off[h] + s));
-      }
-      for (let i = n - 1; i >= 0; i--) {
-        const j = (i + 1) % n, s = Math.min(slew[i], slew[j]);
-        off[i] = hold(i, THREE.MathUtils.clamp(off[i], off[j] - s, off[j] + s));
-      }
-    }
-
-    const p = (i) => {
-      const j = ((i % n) + n) % n;
-      return new THREE.Vector3().copy(this.pos[j]).addScaledVector(this.right[j], off[j]);
-    };
-
-    // Relaxation ANCHORED to the structure above. A free curvature relaxation is
-    // what the old line used, and minimising curvature over a closed lap has a
-    // single fixed point: run it to convergence and the answer stops depending
-    // on where you started, so the corners get erased and you converge on the
-    // flattest-arc geometric line - saturated against the width clamp, sitting
-    // on the outside kerb for half a lap. Blending each sweep's curvature-
-    // minimising target back toward `aim` keeps the apexes while still letting
-    // curvature smooth the transitions, which is what stops a smoothstep offset
-    // profile pinching the apex (apex curvature = the corner's own, plus the
-    // second derivative of the offset).
-    const aim = off.slice();
-    const W = 0.55;
-    for (const [span, iters] of [[16, 25], [8, 30], [4, 30]]) {
-      for (let it = 0; it < iters; it++) {
-        for (let i = 0; i < n; i++) {
-          const mid = p(i - span).add(p(i + span)).multiplyScalar(0.5);
-          const d = mid.sub(this.pos[i]).dot(this.right[i]);
-          off[i] = hold(i, off[i] + (d + (aim[i] - d) * W - off[i]) * 0.25);
-        }
-      }
-    }
-    const sm = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      let a = 0, w = 0;
-      for (let d = -4; d <= 4; d++) { const g = 5 - Math.abs(d); a += off[(i + d + n) % n] * g; w += g; }
-      sm[i] = a / w;
-    }
-    for (let i = 0; i < n; i++) off[i] = hold(i, sm[i]);
-
-    this.lineOffset = off;
-    this.line = [];
-    for (let i = 0; i < n; i++) this.line.push(p(i));
-
-    // curvature of the racing line - what the AI actually brakes for
-    const raw = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      const a = this.line[(i - 3 + n) % n], b = this.line[i], c = this.line[(i + 3) % n];
-      const v1 = new THREE.Vector3().subVectors(b, a).setY(0);
-      const v2 = new THREE.Vector3().subVectors(c, b).setY(0);
-      const l1 = v1.length(), l2 = v2.length();
-      if (l1 < 1e-4 || l2 < 1e-4) continue;
-      v1.divideScalar(l1); v2.divideScalar(l2);
-      const ang = Math.abs(Math.atan2(v1.x * v2.z - v1.z * v2.x, v1.dot(v2)));
-      raw[i] = ang / ((l1 + l2) * 0.5);
-    }
-    this.lineCurv = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      let s = 0;
-      for (let d = -2; d <= 2; d++) s += raw[(i + d + n) % n];
-      this.lineCurv[i] = s / 5;
-    }
   }
 
   buildMeshes() {
@@ -553,6 +343,22 @@ export class Track {
     const y = new Float64Array(n);
     for (let j = 0; j < n; j++) y[j] = fine[j].y + off[j] * Math.tan(bankF(j));
     this.dl = { n, off, P: LP, y, limit, pts };
+
+    // Centreline-indexed view for the AI, ghost and resets: sample 2i of the
+    // fine solve IS centreline sample i.
+    this.lineOffset = new Float32Array(this.n);
+    this.line = [];
+    const raw = new Float32Array(this.n);
+    for (let i = 0; i < this.n; i++) {
+      const j = i * DL_SUB;
+      this.lineOffset[i] = off[j];
+      this.line.push(new THREE.Vector3(LP[j].x, y[j], LP[j].z));
+      raw[i] = Math.abs(curvature(LP[(j - 3 + n) % n], LP[j], LP[(j + 3) % n]));
+    }
+    this.lineCurv = new Float32Array(this.n);
+    for (let i = 0; i < this.n; i++) {
+      this.lineCurv[i] = (raw[(i - 1 + this.n) % this.n] + raw[i] + raw[(i + 1) % this.n]) / 3;
+    }
   }
 
   // F1-game style chevrons: fixed to the track every DASH_EVERY metres, only

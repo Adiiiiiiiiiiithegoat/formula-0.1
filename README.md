@@ -10,7 +10,7 @@ the folder, drive.
 
 Seven real Grand Prix circuits at **1:1 scale**, built from surveyed OpenStreetMap
 centrelines rather than drawn by hand — every lap length lands within 0.25% of the
-official figure, and a lap at 95% of the car's limits lands within a few per cent of real pole time.
+official figure, and the Hard AI laps within **about 1% of real pole time** on average.
 
 ---
 
@@ -121,16 +121,16 @@ a headless simulation of the actual game physics.
 
 | Circuit | Length | Official | Δ | Elevation | Hard AI | Real pole |
 |---|---:|---:|---:|---:|---:|---:|
-| Monaco | 3329 m | 3337 m | −0.25% | 48 m | 1:17.3 | ~1:10.5 |
-| Silverstone | 5891 m | 5891 m | +0.01% | 13 m | 1:39.0 | ~1:26 |
-| Monza | 5791 m | 5793 m | −0.04% | 15 m | 1:26.7 | ~1:20 |
-| Spa-Francorchamps | 6996 m | 7004 m | −0.11% | **101 m** | 1:51.5 | ~1:42.5 |
-| Zandvoort | 4267 m | 4259 m | +0.18% | 5 m, 19° banking | 1:19.2 | ~1:10 |
-| Red Bull Ring | 4315 m | 4318 m | −0.06% | 59 m | 1:10.6 | ~1:04 |
-| Yas Marina | 5286 m | 5281 m | +0.09% | 6 m | 1:32.8 | ~1:23 |
+| Monaco | 3329 m | 3337 m | −0.25% | 48 m | 1:10.0 | ~1:10.5 |
+| Silverstone | 5891 m | 5891 m | +0.01% | 13 m | 1:28.0 | ~1:26 |
+| Monza | 5791 m | 5793 m | −0.04% | 15 m | 1:18.7 | ~1:20 |
+| Spa-Francorchamps | 6996 m | 7004 m | −0.11% | **101 m** | 1:41.8 | ~1:42.5 |
+| Zandvoort | 4267 m | 4259 m | +0.18% | 5 m, 19° banking | 1:13.0 | ~1:10 |
+| Red Bull Ring | 4315 m | 4318 m | −0.06% | 59 m | 1:04.9 | ~1:04 |
+| Yas Marina | 5286 m | 5281 m | +0.09% | 6 m | 1:24.0 | ~1:23 |
 
-Hard runs about +11% off real pole, Medium +16% and Easy +23%. The AI still drives
-its older corner-template line; the driver's line is faster.
+Hard runs about +1% off real pole, Medium +5% and Easy +13%. Everyone, AI and
+the line you see, drives the same solved racing line.
 
 ## How the circuit data was built
 
@@ -148,7 +148,9 @@ its older corner-template line; the driver's line is faster.
 3. **Elevation** is sampled along each lap from SRTM 30 m via
    [opentopodata.org](https://www.opentopodata.org/), then smoothed and
    gradient-limited. SRTM is terrain data, not a road survey, so Spa's 101 m is
-   right in magnitude while Eau Rouge comes out gentler than the real cambered road.
+   right in magnitude but its 30 m grid flattens Eau Rouge to ~12%. `climbs` in
+   `tracks.js` reshapes that stretch between the surveyed end heights - same total
+   climb - so Raidillon peaks at a real ~17%.
 4. **Point spacing is adaptive** (Ramer–Douglas–Peucker): dense through hairpins,
    sparse down straights. All seven circuits fit in 20 KB.
 5. **Node 0 of every trace is the start/finish line** — verified by rendering each

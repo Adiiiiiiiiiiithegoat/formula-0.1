@@ -458,12 +458,15 @@ export class Session {
     const f = c.forward;
     const lat = c.vel.dot(c.right);
     const back = 8.8 + Math.min(3, c.speed * 0.045);
-    const pos = new THREE.Vector3(
-      c.pos.x - f.x * back - lat * 0.10,
-      (c.frameInfo.surfaceY || 0) + 3.4 + Math.min(0.9, c.speed * 0.011),
-      c.pos.z - f.z * back - lat * 0.10,
-    );
-    const look = new THREE.Vector3(c.pos.x + f.x * 9, (c.frameInfo.surfaceY || 0) + 1.4, c.pos.z + f.z * 9);
+    // Heights come from the road under each point, not under the car, so the
+    // camera rides over crests and tilts up Raidillon instead of staring into it.
+    const T = this.track, hint = c.frameInfo.i;
+    const pos = new THREE.Vector3(c.pos.x - f.x * back - lat * 0.10, 0, c.pos.z - f.z * back - lat * 0.10);
+    const look = new THREE.Vector3(c.pos.x + f.x * 9, 0, c.pos.z + f.z * 9);
+    const yCar = c.frameInfo.surfaceY || 0;
+    const yBack = T.frame(pos, hint).surfaceY, yAhead = T.frame(look, hint).surfaceY;
+    pos.y = Math.max(yBack, yCar) + 3.4 + Math.min(0.9, c.speed * 0.011);
+    look.y = yCar + (yAhead - yCar) * 0.6 + 1.4;   // part-way, so the car stays in frame
     return { pos, look };
   }
 

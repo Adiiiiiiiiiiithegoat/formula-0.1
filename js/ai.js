@@ -154,7 +154,7 @@ export class AIDriver {
   planOffset(dt, cars, prog, speed) {
     const track = this.track;
     const lineOff = track.lineOffset[track.indexAtLapDist(prog)];
-    const room = track.halfWidth - 1.6;
+    const room = track.halfWidth - (P.halfWidth + 0.3);   // same margin as the line
     const clampToTrack = (o) => THREE.MathUtils.clamp(o, -room - lineOff, room - lineOff);
 
     const ahead = this.carAhead(cars, prog);
@@ -181,7 +181,7 @@ export class AIDriver {
     }
 
     // running wide: pull back toward the middle before the tyres leave the asphalt
-    const edge = track.halfWidth - 1.4;
+    const edge = track.halfWidth - 1.2;
     const mine = this.car.frameInfo.offset;
     if (Math.abs(mine) > edge) want -= Math.sign(mine) * (Math.abs(mine) - edge) * 1.6;
 
@@ -222,7 +222,7 @@ export function estimateLapTime(track, pace) {
   }
   let t = 0;
   for (let i = 0; i < n; i++) t += ds[i] / Math.max(4, (v[i] + v[(i + 1) % n]) / 2);
-  // Checked against the headless sim: matches the Hard AI's laps within ~0.5%,
-  // so grid times match race pace with no correction factor.
-  return t;
+  // The quasi-static pass is ~1.1% optimistic against what the AI actually laps
+  // in; calibrated against the headless sim so grid times match race pace.
+  return t * 1.011;
 }
