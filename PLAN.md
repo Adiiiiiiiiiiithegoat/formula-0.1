@@ -11,14 +11,25 @@
 ## Racing line rework
 - [x] Finish and commit the driven racing line and runoff shoulder in js/track.js (uncommitted)
 - [x] Commit test-track.mjs once the geometry check passes on all seven circuits
-- [ ] Re-check the README's Hard AI lap times after the centreline spacing fix
+- [x] Re-check the README's Hard AI lap times after the centreline spacing fix
 
 ## Feedback round
 - [x] PS4/PS5 controller support for driving (R2/L2/stick, Triangle reset, Options pause)
 - [ ] Test the controller on a real pad, then commit
 - [ ] Controller navigation in menus
-- [ ] Fix the map bugs (need specifics: which track, what happens)
-- [ ] Rework car handling to feel more like an F1 car
+- [x] Real banking: Zandvoort Hugenholtz 19° and Arie Luyendijk 18°, in mesh and physics
+- [x] Car pitches and rolls with gradient and banking
+- [ ] Remaining terrain oddities (need specifics: which track, what looks wrong)
+- [x] F1-shaped physics: traction then power-limited accel, downforce braking and grip
+- [ ] Playtest the new handling; tune from feedback
+- [x] Auto-reset after 5 s driving the wrong way
+
+## Racing line v2
+- [x] racingLine.js solver + speed limits from real physics, 2 m resample
+- [x] F1-style chevron dashes, coloured per frame from the car's speed
+- [x] Debug f01.place(lapMetres, kmh) and Node test incl. scripted lap on all 7 tracks
+- [x] Screenshot-check the five Spa scenarios
+- [ ] Switch the AI onto the new line (needs your OK)
 
 ## Release
 - [x] Live on GitHub Pages with README, screenshots and licence credits

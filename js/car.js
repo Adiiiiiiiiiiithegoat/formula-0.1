@@ -4,39 +4,49 @@ import * as THREE from './vendor/three.module.js';
 // Shared performance parameters. EVERY car — player and AI, every team — uses
 // these exact numbers. Livery is cosmetic; only AI difficulty changes AI pace.
 // ---------------------------------------------------------------------------
+const G = 9.81;
+
 export const P = {
   wheelbase: 3.6,
   halfWidth: 1.0,
   halfLength: 2.6,
-  // Tuned against the real 1:1 circuit geometry so lap times land within a few
-  // per cent of real F1 pace. Still short of a real car's ~5g of cornering,
-  // deliberately: the shortfall is what keeps it forgiving.
-  topSpeed: 96.0,        // m/s (~345 km/h), the drag-limited terminal speed
-  engineAccel: 20.0,     // m/s^2 at standstill on full throttle
-  brakeAccel: 55.0,
+  // F1-shaped envelope at 1:1 scale. Low speed is mechanical grip and
+  // wheelspin; high speed is downforce and power. That contrast - gentle off
+  // a hairpin, savage braking and cornering at 300 km/h - is the F1 feel.
+  topSpeed: 96.0,        // m/s (~345 km/h), where power meets drag
+  tractionAccel: 11.0,   // m/s^2 wheelspin limit at low speed (0-100 in ~2.6 s)
+  powerAccel: 980,       // W/kg: drive accel is power/v once traction allows
+  brakeGrip: 22.0,       // m/s^2 tyre braking at low speed, rises with downforce
   reverseAccel: 7.0,
   reverseMax: 12.0,
-  dragOn: 0.00213,       // v^2 coefficient, set to hit topSpeed
+  dragOn: 0.001059,      // v^2 coefficient: power/topSpeed = drag + roll
   rollOn: 0.45,
-  dragOff: 0.0035,
+  dragOff: 0.0025,
   rollOff: 3.6,
   offThrottle: 0.62,     // engine multiplier off track
-  gripOn: 30.0,          // mechanical lateral accel, m/s^2 (generous on purpose)
-  gripKerb: 25.0,
-  gripOff: 17.0,
-  // Downforce: real cornering grip climbs with speed, which is why Silverstone
-  // and Spa are so much faster than their corner radii alone suggest. Without
-  // this the fast circuits come out ~14% off the pace while Monaco is spot on.
-  aeroGrip: 1.05e-4,      // grip multiplier = 1 + aeroGrip * v^2 (x1.8 at top speed)
+  gripOn: 24.0,          // mechanical lateral accel, m/s^2 (~2.4 g)
+  gripKerb: 20.0,
+  gripOff: 12.0,
+  // Downforce: grip multiplier = 1 + aeroGrip * v^2. x1.5 at 200 km/h,
+  // x2.4 at top speed (~5.7 g), which is real F1 territory.
+  aeroGrip: 1.5e-4,
   steerOverdrive: 1.22,  // >1 so you *can* provoke a slide if you overdrive it
   steerMax: 0.50,
   slipFree: 4.0,         // lateral slip you get for free before the rear moves
-  slipYaw: 0.055,        // oversteer gain past that...
+  slipYaw: 0.035,        // oversteer gain past that...
   slipCap: 7.0,          // ...but capped, so a slide never feeds itself into a pirouette
   slipFade: 8.5,         // slip at which steering authority has halved (understeer wins)
   yawMax: 3.4,
   spinDamp: 2.2,
 };
+
+// Shared limits: the physics below, the racing line and the AI all use these.
+export const aero = (v) => 1 + P.aeroGrip * v * v;
+export const lateralGrip = (v, base = P.gripOn) => base * aero(v);
+// full-throttle drive accel at speed v (before drag)
+export const driveAccel = (v) => Math.min(P.tractionAccel * aero(v), P.powerAccel / Math.max(1, v));
+// full braking decel at speed v, drag and rolling resistance included
+export const brakeDecel = (v) => P.brakeGrip * aero(v) + P.dragOn * v * v + P.rollOn;
 
 const lam = (c) => new THREE.MeshLambertMaterial({ color: c, flatShading: true });
 
@@ -189,7 +199,7 @@ export class Car {
     }
     this.throttle = to(this.throttle, input.throttle, 5.5, 8.0);
     this.brake = to(this.brake, input.brake, 9.0, 11.0);
-    this.steer = to(this.steer, input.steer, 6.5, 11.0);
+    this.steer = to(this.steer, input.steer, 9.0, 12.0);
 
     const f = this.track.frame(this.pos, this.hint);
     this.hint = f.i;
@@ -203,7 +213,7 @@ export class Car {
     // what the tyres can actually *hold*. Splitting the two is what makes hard
     // mid-corner braking - and only that - genuinely unsettle the car.
     const base = this.offTrack ? P.gripOff : (onKerb ? P.gripKerb : P.gripOn);
-    const surfaceGrip = base * (1 + P.aeroGrip * this.vel.lengthSq());
+    const surfaceGrip = base * aero(this.vel.length());
     const gripLat = surfaceGrip * (1 - 0.24 * this.brake * Math.min(1, Math.abs(this.steer)));
 
     const fwd = new THREE.Vector3(Math.sin(this.yaw), 0, Math.cos(this.yaw));
@@ -236,16 +246,19 @@ export class Car {
     const bite = gripLat * dt;
     vLat = Math.abs(vLat) <= bite ? 0 : vLat - Math.sign(vLat) * bite;
     vLat -= vLat * Math.min(1, P.spinDamp * dt * 0.25);
+    // banking: gravity pulls toward the low side, which is the inside of a
+    // banked corner, so it adds to what the tyres can hold
+    vLat -= G * Math.sin(f.bank || 0) * nr.dot(this.track.right[f.i]) * dt;
 
     // --- longitudinal ------------------------------------------------------
     const engineMul = this.offTrack ? P.offThrottle : 1;
     const drag = this.offTrack ? P.dragOff : P.dragOn;
     const roll = this.offTrack ? P.rollOff : P.rollOn;
     if (this.throttle > 0.01 && this.brake < 0.5) {
-      vLong += this.throttle * P.engineAccel * engineMul * dt;
+      vLong += this.throttle * driveAccel(Math.abs(vLong)) * engineMul * dt;
     }
     if (this.brake > 0.01) {
-      if (vLong > 0.4) vLong = Math.max(0, vLong - this.brake * P.brakeAccel * dt);
+      if (vLong > 0.4) vLong = Math.max(0, vLong - this.brake * P.brakeGrip * aero(vLong) * dt);
       else vLong = Math.max(-P.reverseMax, vLong - this.brake * P.reverseAccel * dt);
     }
     vLong -= (drag * vLong * Math.abs(vLong) + roll * Math.sign(vLong)) * dt;
@@ -253,7 +266,7 @@ export class Car {
 
     // gravity component along the slope (Spa / Red Bull Ring actually feel hilly)
     const slope = this.slopeAt(f);
-    vLong -= 9.81 * slope * dt;
+    vLong -= G * slope * dt;
 
     this.vel.copy(nf).multiplyScalar(vLong).addScaledVector(nr, vLat);
     this.pos.addScaledVector(this.vel, dt);
@@ -317,11 +330,17 @@ export class Car {
   syncMesh() {
     const f = this.frameInfo;
     this.mesh.position.set(this.pos.x, (f.surfaceY || 0) + 0.02, this.pos.z);
-    this.mesh.rotation.set(0, this.yaw, 0);
-    // visual lean: roll into the corner, pitch under braking
+    // Sit on the road: pitch with the gradient, roll with the banking (YXZ so
+    // pitch and roll are about the car's own axes), plus a little body lean.
+    const t = this.track, i = f.i || 0;
+    const facing = Math.cos(this.yaw - Math.atan2(t.tan[i].x, t.tan[i].z));
+    const grade = this.slopeAt(f);
     const lat = this.vel.dot(this.right);
-    this.mesh.rotation.z = THREE.MathUtils.clamp(this.turnRate * 0.09 + lat * 0.006, -0.09, 0.09);
-    this.mesh.rotation.x = THREE.MathUtils.clamp(this.brake * 0.035 - this.throttle * 0.015, -0.05, 0.05);
+    this.mesh.rotation.order = 'YXZ';
+    this.mesh.rotation.set(
+      -Math.atan(grade) + THREE.MathUtils.clamp(this.brake * 0.035 - this.throttle * 0.015, -0.05, 0.05),
+      this.yaw,
+      -(f.bank || 0) * facing + THREE.MathUtils.clamp(this.turnRate * 0.09 + lat * 0.006, -0.09, 0.09));
     const w = this.mesh.userData.wheels;
     if (w) {
       const spin = this.vel.dot(this.forward) * 0.09;

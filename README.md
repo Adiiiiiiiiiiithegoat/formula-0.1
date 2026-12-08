@@ -10,7 +10,7 @@ the folder, drive.
 
 Seven real Grand Prix circuits at **1:1 scale**, built from surveyed OpenStreetMap
 centrelines rather than drawn by hand — every lap length lands within 0.25% of the
-official figure, and the Hard AI laps within **2.6% of real pole time** on average.
+official figure, and a lap at 95% of the car's limits lands within a few per cent of real pole time.
 
 ---
 
@@ -47,10 +47,11 @@ The grid is set on lap time, you included.
 out together after a random delay. Touch the throttle early and it's a jump start —
 you go, but you carry a +5 s penalty to the flag.
 
-**A speed-reactive racing line,** the way the F1 games do it: **green** where you
-have room to accelerate, **amber** where the corner ahead won't take much more than
-you're already carrying, **red** once you're past the point where you could still
-slow down for it. It recolours every frame from your actual speed.
+**A speed-reactive racing line,** the way the F1 games do it: chevrons fixed to the
+track ahead of you, solved as a smooth minimum-curvature path, with a speed limit at
+every point from the car's real grip, downforce and braking. Each frame every chevron
+compares your actual speed to its limit: **green** with room to spare, **amber** at
+the limit, **red** too fast to make it.
 
 **A live minimap** showing the real circuit outline, the start line, and every car
 on track.
@@ -85,6 +86,11 @@ Everything persists in `localStorage`: best laps, recent race results, settings.
 | `R` | Reset to the racing line (invalidates the current lap) |
 | `Esc` | Pause — resume, restart, or quit to menu |
 
+**PS4 / PS5 / Xbox controller:** R2 throttle, L2 brake (both analog), left stick
+steer, Triangle reset, Options pause. Menus still need mouse or keyboard.
+
+Drive the wrong way round for five seconds and you are put back on the line.
+
 Click once on the page before expecting sound; browsers block audio until a user
 gesture.
 
@@ -115,15 +121,16 @@ a headless simulation of the actual game physics.
 
 | Circuit | Length | Official | Δ | Elevation | Hard AI | Real pole |
 |---|---:|---:|---:|---:|---:|---:|
-| Monaco | 3329 m | 3337 m | −0.25% | 48 m | 1:07.1 | ~1:10.5 |
-| Silverstone | 5891 m | 5891 m | +0.01% | 13 m | 1:33.6 | ~1:26 |
-| Monza | 5791 m | 5793 m | −0.04% | 15 m | 1:20.2 | ~1:20 |
-| Spa-Francorchamps | 6996 m | 7004 m | −0.11% | **101 m** | 1:45.3 | ~1:42.5 |
-| Zandvoort | 4267 m | 4259 m | +0.18% | 5 m | 1:13.5 | ~1:10 |
-| Red Bull Ring | 4315 m | 4318 m | −0.06% | 59 m | 1:04.6 | ~1:04 |
-| Yas Marina | 5286 m | 5281 m | +0.09% | 6 m | 1:27.1 | ~1:23 |
+| Monaco | 3329 m | 3337 m | −0.25% | 48 m | 1:17.3 | ~1:10.5 |
+| Silverstone | 5891 m | 5891 m | +0.01% | 13 m | 1:39.0 | ~1:26 |
+| Monza | 5791 m | 5793 m | −0.04% | 15 m | 1:26.7 | ~1:20 |
+| Spa-Francorchamps | 6996 m | 7004 m | −0.11% | **101 m** | 1:51.5 | ~1:42.5 |
+| Zandvoort | 4267 m | 4259 m | +0.18% | 5 m, 19° banking | 1:19.2 | ~1:10 |
+| Red Bull Ring | 4315 m | 4318 m | −0.06% | 59 m | 1:10.6 | ~1:04 |
+| Yas Marina | 5286 m | 5281 m | +0.09% | 6 m | 1:32.8 | ~1:23 |
 
-Medium runs +6.3% off real pole and Easy +13.8%, so the ladder is a real one.
+Hard runs about +11% off real pole, Medium +16% and Easy +23%. The AI still drives
+its older corner-template line; the driver's line is faster.
 
 ## How the circuit data was built
 
@@ -159,6 +166,7 @@ js/
   main.js             renderer, input, screen flow
   session.js          one driving session: phases, timing, classification, camera
   track.js            spline → centreline, racing line, terrain, road meshes
+  racingLine.js       driven racing line solver + speed limits (pure maths)
   tracks.js           generated circuit geometry (see above)
   car.js              shared physics parameters + the car model
   ai.js               pure-pursuit AI driver, difficulty pace, lap-time estimator
@@ -178,11 +186,12 @@ A few of the less obvious decisions, mostly things that were wrong first:
 - **Team choice is cosmetic.** Every car runs the identical parameter block in
   `car.js`. Only `DIFFICULTY.pace` in `ai.js` changes anyone's speed, applied
   uniformly to all twenty AI cars.
-- **The car has downforce.** Grip rises with speed (`aeroGrip`), because that is why
-  Silverstone and Spa are so much faster than their corner radii alone suggest.
-  Without the term, the fast circuits sat ~14% off the pace while Monaco was spot on.
-  It is still short of a real car's ~5 g of cornering, deliberately — the shortfall
-  is what keeps it forgiving.
+- **The car is F1-shaped.** Low speed is mechanical grip (~2.4 g) and wheelspin;
+  high speed is downforce (grip and braking x2.4 at top speed, ~5.7 g) and power
+  (`driveAccel` = power/v). Gentle off a hairpin, savage at 300 km/h. The racing
+  line, the AI and the physics all share `lateralGrip` / `brakeDecel` in `car.js`.
+- **Banking is real.** `banks` in `tracks.js` tilts the road, kerbs, barriers and
+  terrain, and gravity along the camber adds to cornering grip.
 - **The terrain follows the circuit's own topography.** The apron beside the track
   eases onto a heavily smoothed version of the track's *own* elevation, not onto a
   single flat plane. Easing to a global minimum is what turns a circuit with 100 m
@@ -193,10 +202,12 @@ A few of the less obvious decisions, mostly things that were wrong first:
   tunnel run and 3 m from it in plan — spreads its apron over the road below and the
   car ends up driving underneath the ground. The same function grounds every tree and
   building, so nothing floats.
-- **The racing line is relaxed multi-scale.** A single fine stencil propagates
-  information only a few samples per sweep, so on a full-length lap (Spa is 1748
-  samples) it never converges and leaves kinks — a 2.5 m radius on a straight. Coarse
-  sweeps settle the broad shape, fine sweeps sharpen the apexes.
+- **The racing line is solved multi-scale** (`racingLine.js`) on a 2 m resample:
+  each point slides sideways until its curvature is the average of its neighbours',
+  coarse to fine, inside the track minus the car's half-width. Speed limits come from
+  the physics with a backward braking pass only — a forward acceleration pass would
+  turn the line red after a good exit. `node test-track.mjs` checks every circuit,
+  including a scripted lap at 95% of the limits.
 - **The AI drives on a margin.** `GRIP_MARGIN` / `BRAKE_MARGIN` keep it inside the
   car's real envelope; a lookahead driver aiming for 100% simply runs wide and never
   recovers. `estimateLapTime()` is calibrated against the same simulation, so

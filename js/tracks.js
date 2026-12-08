@@ -152,7 +152,9 @@ export const TRACKS = [
     halfWidth: 6.0, runoff: 7, scenery: 'dunes',
     sky: 0xa8d4f0, ground: 0xcfc08a, hue: 0xd9c894,
     start: 0,
-    blurb: 'Dune-lined and relentless. Banked Tarzan hairpin and the banked final corner.',
+    blurb: 'Dune-lined and relentless. The 19° banked Hugenholtz and the 18° banked final corner.',
+    // [from, to] lap metres, degrees: Hugenholtzbocht and Arie Luyendijkbocht
+    banks: [[860, 990, 19], [3770, 3975, 18]],
     points: [
       [341.2,3.3,80.2],[232,4.8,343.6],[190.6,4.9,440.1],[180.7,4.8,451.3],[167,4.8,457.3],[155.1,4.7,458.8],
       [140.6,4.6,455.6],[128.4,4.4,446.8],[120.9,4.3,437.5],[117,4.1,426.2],[116.2,4,411.2],[162,3,300.4],

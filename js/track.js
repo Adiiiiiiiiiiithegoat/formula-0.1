@@ -1,5 +1,6 @@
 import * as THREE from './vendor/three.module.js';
-import { P } from './car.js';
+import { P, brakeDecel, lateralGrip } from './car.js';
+import { curvature, solveLine, speedLimits } from './racingLine.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const SPACING = 4;          // centreline sample spacing in metres
@@ -18,9 +19,13 @@ const CORNER_FULL = 0.006;
 // the apex→exit run. A late apex costs entry speed and buys exit speed, which
 // is the trade a real line makes, and it stops compound corners being cut.
 const LATE_APEX = 0.32;
-const LINE_SUB = 3;         // render samples per centreline sample (~1.3 m)
-const LINE_HALF_W = 0.45;   // ribbon half-width in metres
-const LINE_Y = 0.09;        // ribbon height above the road (kerbs sit at 0.06)
+// Driven racing line (racingLine.js) and its F1-style dash overlay.
+const DL_SUB = 2;           // solver samples per centreline sample (2 m)
+const DASH_EVERY = 4;       // metres between dashes
+const DASH_W = 0.8, DASH_L = 1.2, DASH_NOTCH = 0.22;
+const DASH_LIFT = 0.05;     // asphalt sits at +0.02, so 3 cm above the road
+const SAFETY = 0.95;        // line limits are slightly cautious
+const G = 9.81;
 
 // Terrain beside the circuit: [metres outside the barrier, blend toward the local
 // landscape, blend on down to the distant ground plane]. Distances are scaled down
@@ -32,9 +37,15 @@ const LINE_Y = 0.09;        // ribbon height above the road (kerbs sit at 0.06)
 const TERRAIN = [[0, 0, 0], [30, 0, 0], [85, 0.45, 0], [155, 0.85, 0], [230, 1, 0], [310, 1, 1]];
 const TERRAIN_MAX = 310;
 
-const LINE_GREEN = [0.16, 0.85, 0.36];
-const LINE_AMBER = [0.98, 0.78, 0.10];
-const LINE_RED = [0.94, 0.20, 0.16];
+// HUD legend colours (index.html #line-key), so the dashes match it exactly
+const C_GREEN = new THREE.Color(0x2ad95c), C_AMBER = new THREE.Color(0xfac81a);
+const C_RED = new THREE.Color(0xf0332a), C_ROAD = new THREE.Color(0x53585e);
+
+function mixCh(g, a, r, road, toAmber, toRed, fade) {
+  let c = g + (a - g) * toAmber;
+  c += (r - c) * toRed;
+  return c + (road - c) * fade;
+}
 
 // --- geometry helpers -------------------------------------------------------
 
@@ -110,20 +121,6 @@ function mergeGeoms(list) {
   return out;
 }
 
-// Longitudinal acceleration -> colour, as a fraction of full braking. Amber is
-// the hinge: clearly on the throttle ramps to green, clearly braking ramps to
-// red, and the band between them stays amber so a coasting stretch does not
-// flicker. Holding flat out at terminal speed is a≈0 but still green, which is
-// why the green threshold sits just below zero rather than above it.
-function actionColor(a, out) {
-  const t = a / P.brakeAccel;
-  const g = THREE.MathUtils.clamp((t + 0.06) / 0.08, 0, 1);
-  const r = THREE.MathUtils.clamp((-t - 0.06) / 0.24, 0, 1);
-  const c = r > 0 ? LINE_RED : LINE_GREEN;
-  const f = r > 0 ? r : g;
-  for (let i = 0; i < 3; i++) out[i] = LINE_AMBER[i] + (c[i] - LINE_AMBER[i]) * f;
-}
-
 // --- track ------------------------------------------------------------------
 
 export class Track {
@@ -161,6 +158,7 @@ export class Track {
     curve.updateArcLengths();
     const n = Math.max(64, Math.round(curve.getLength() / SPACING));
 
+    this.curve = curve;
     this.pos = curve.getSpacedPoints(n);
     this.pos.pop();                     // getSpacedPoints repeats the first point
     this.n = this.pos.length;
@@ -201,11 +199,13 @@ export class Track {
     this.startIndex = best;
     this.startS = this.dist[best];
 
+    this.computeBanking();
+
     this.computeLandscape();
 
     this.computeTerrainReach();
-    this.buildRacingLine();
-    this.buildSpeedProfile();
+    this.buildRacingLine();      // the AI's path (unchanged)
+    this.buildDriveLine();       // the line shown to the driver
     this.group = new THREE.Group();
     this.buildMeshes();
   }
@@ -426,11 +426,10 @@ export class Track {
     const n = this.n, hw = this.halfWidth;
     const inner = [], outer = [], wallL = [], wallR = [];
     for (let i = 0; i < n; i++) {
-      const p = this.pos[i], r = this.right[i];
-      inner.push(new THREE.Vector3().copy(p).addScaledVector(r, -hw));
-      outer.push(new THREE.Vector3().copy(p).addScaledVector(r, hw));
-      wallL.push(new THREE.Vector3().copy(p).addScaledVector(r, -this.wallDist).setY(p.y - 0.15));
-      wallR.push(new THREE.Vector3().copy(p).addScaledVector(r, this.wallDist).setY(p.y - 0.15));
+      inner.push(this.at(i, -hw));
+      outer.push(this.at(i, hw));
+      wallL.push(this.at(i, -this.wallDist, -0.15));
+      wallR.push(this.at(i, this.wallDist, -0.15));
     }
     this.wallL = wallL; this.wallR = wallR;
 
@@ -441,7 +440,7 @@ export class Track {
       const clear = TERRAIN[r][0] * (this.reach[i] / TERRAIN_MAX);
       return new THREE.Vector3().copy(p)
         .addScaledVector(this.right[i], side * (this.wallDist + clear))
-        .setY(this.terrainY(clear, i));
+        .setY(this.terrainY(clear, i, side));
     });
     for (let r = 0; r < TERRAIN.length - 1; r++) {
       const shade = r === 0 ? this.def.hue : this.def.ground;
@@ -458,9 +457,8 @@ export class Track {
     const runoff = (side) => {
       const a = [], b = [];
       for (let i = 0; i < n; i++) {
-        const p = this.pos[i], r = this.right[i];
-        a.push(new THREE.Vector3().copy(p).addScaledVector(r, side * hw));
-        b.push(new THREE.Vector3().copy(p).addScaledVector(r, side * this.wallDist).setY(this.terrainY(0, i)));
+        a.push(this.at(i, side * hw));
+        b.push(this.at(i, side * this.wallDist).setY(this.terrainY(0, i, side)));
       }
       const m = side < 0 ? ribbon(b, a, this.def.hue, 0) : ribbon(a, b, this.def.hue, 0);
       m.name = 'runoff';
@@ -472,9 +470,8 @@ export class Track {
     const edgeLine = (side) => {
       const a = [], b = [];
       for (let i = 0; i < n; i++) {
-        const p = this.pos[i], r = this.right[i];
-        a.push(new THREE.Vector3().copy(p).addScaledVector(r, side * (hw - 0.5)));
-        b.push(new THREE.Vector3().copy(p).addScaledVector(r, side * (hw - 0.08)));
+        a.push(this.at(i, side * (hw - 0.5)));
+        b.push(this.at(i, side * (hw - 0.08)));
       }
       return ribbon(a, b, 0xe8e8e8, 0.05);
     };
@@ -493,75 +490,171 @@ export class Track {
     };
     this.group.add(rail(wallL, -1)); this.group.add(rail(wallR, 1));
 
-    this.buildLineRibbon();
+    this.buildDashes();
   }
 
-  // Racing line overlay, resampled off a Catmull-Rom through the baked line.
-  // At the centreline's own 4 m spacing a Monaco hairpin (R≈12 m) turns ~19° per
-  // segment and the ribbon reads as a chain of flat facets; at ~1.3 m it reads
-  // as a curve. Sampling by curve parameter rather than by arc length keeps
-  // every render vertex mapped to a known centreline index, which is what lets
-  // the colour pass index straight into the baked speed profile.
-  buildLineRibbon() {
-    const n = this.n, M = n * LINE_SUB;
-    const curve = new THREE.CatmullRomCurve3(this.line, true, 'centripetal', 0.5);
-    const pts = [];
-    for (let q = 0; q < M; q++) pts.push(curve.getPoint(q / M));
-
-    // lap distance at each render sample, so the colour pass knows how far ahead
-    // of the driver it is
-    this.lineProg = new Float32Array(M);
-    for (let q = 0; q < M; q++) {
-      const u = q / LINE_SUB, i = Math.floor(u) % n, f = u - Math.floor(u);
-      const j = (i + 1) % n, d0 = this.dist[i];
-      const seg = (j === 0 ? this.length : this.dist[j]) - d0;
-      this.lineProg[q] = this.lapProgress(d0 + seg * f);
-    }
-
-    // The strip is laid on the line's OWN normal. Offsetting along the
-    // centreline normal - which is what this used to do - skews and stretches it
-    // through corners, exactly where the two disagree most.
-    const a = [], b = [];
-    const t = new THREE.Vector3(), nrm = new THREE.Vector3();
-    for (let q = 0; q < M; q++) {
-      const p = pts[q];
-      t.subVectors(pts[(q + 1) % M], pts[(q - 1 + M) % M]).setY(0).normalize();
-      nrm.crossVectors(t, UP).normalize().multiplyScalar(LINE_HALF_W);
-      a.push(new THREE.Vector3(p.x - nrm.x, p.y + LINE_Y, p.z - nrm.z));
-      b.push(new THREE.Vector3(p.x + nrm.x, p.y + LINE_Y, p.z + nrm.z));
-    }
-    const geo = ribbonGeom(a, b, 0, true);
-    const col = new THREE.BufferAttribute(new Float32Array(M * 2 * 3), 3);
-    col.setUsage(THREE.DynamicDrawUsage);
-    geo.setAttribute('color', col);
-    this.racingLineMesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
-      vertexColors: true, transparent: true, opacity: 0.85, depthWrite: false,
-    }));
-    this.racingLineMesh.renderOrder = 2;
-    this.group.add(this.racingLineMesh);
-    this.bakeLineAction();
-    this.updateRacingLine(0, 0);
+  // Point `o` metres right of centreline sample i, on the (possibly banked)
+  // road surface, raised by `lift`.
+  at(i, o, lift = 0) {
+    const p = this.pos[i], r = this.right[i];
+    return new THREE.Vector3(p.x + r.x * o, p.y + o * Math.tan(this.bank[i]) + lift, p.z + r.z * o);
   }
 
-  // What the line asks of you at every point, baked once per track: the
-  // longitudinal acceleration the speed profile implies there. Negative means
-  // you should be braking, and since the profile's braking zones are solved
-  // backwards from each corner they start well before the corner geometry does -
-  // so red lands where you have to act, not where the corner happens to begin.
-  bakeLineAction() {
+  // Banking per centreline sample, radians, + = right side higher. Each band
+  // in def.banks is [fromLapMetres, toLapMetres, degrees]; the high side is
+  // always the outside of the corner, and it ramps in/out over 30 m.
+  computeBanking() {
     const n = this.n;
-    const acc = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      const j = (i + 1) % n;
-      const ds = this.line[i].distanceTo(this.line[j]);
-      acc[i] = ds > 1e-4 ? this.lineSpeed[i] * (this.lineSpeed[j] - this.lineSpeed[i]) / ds : 0;
+    this.bank = new Float32Array(n);
+    for (const [a, b, deg] of this.def.banks || []) {
+      let sum = 0;
+      for (let i = 0; i < n; i++) {
+        const d = this.lapProgress(this.dist[i]);
+        if (d >= a && d <= b) sum += this.curv[i];
+      }
+      const sign = Math.sign(sum);   // left-hander (k > 0): right side is outside, so up
+      const RAMP = 30, rad = deg * Math.PI / 180;
+      for (let i = 0; i < n; i++) {
+        const d = this.lapProgress(this.dist[i]);
+        const t = Math.min(d - a + RAMP, b + RAMP - d) / RAMP;
+        if (t <= 0) continue;
+        const f = Math.min(1, t);
+        this.bank[i] = sign * rad * f * f * (3 - 2 * f);
+      }
     }
-    this.lineAccel = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      let s = 0;
-      for (let d = -2; d <= 2; d++) s += acc[(i + d + n) % n];
-      this.lineAccel[i] = s / 5;   // ramp the colour instead of banding it
+  }
+
+  // The line shown to the driver: solved on a 2 m resample of the same curve
+  // (every 2nd sample IS centreline sample i, so mapping back is exact), with a
+  // speed limit at every point taken from the car's real physics.
+  buildDriveLine() {
+    const n = this.n * DL_SUB;
+    const fine = this.curve.getSpacedPoints(n);
+    fine.pop();
+    const hw = this.halfWidth;
+    const pts = fine.map((p, i) => {
+      const a = fine[(i - 1 + n) % n], b = fine[(i + 1) % n];
+      const l = Math.hypot(b.x - a.x, b.z - a.z) || 1;
+      const tx = (b.x - a.x) / l, tz = (b.z - a.z) / l;
+      return { x: p.x, z: p.z, nx: -tz, nz: tx, halfPlus: hw, halfMinus: hw };
+    });
+    const { off, P: LP } = solveLine(pts, P.halfWidth + 0.3);
+    const bankF = (j) => this.bank[Math.floor(j / DL_SUB) % this.n];
+    // Cornering: v^2 k <= grip(v) + g sin(bank), and yaw rate v k <= yawMax.
+    const corner = (k, j) => {
+      const g0 = P.gripOn * SAFETY, a = P.aeroGrip, b = G * Math.abs(Math.sin(bankF(j)));
+      const den = k - g0 * a;
+      const vGrip = den <= 1e-9 ? 1e9 : Math.sqrt((g0 + b) / den);
+      return Math.min(vGrip, k > 1e-6 ? P.yawMax / k : 1e9);
+    };
+    const limit = speedLimits(LP, corner, (v) => brakeDecel(v) * SAFETY, P.topSpeed);
+
+    // 3D points of the line, on the (banked) road surface
+    const y = new Float64Array(n);
+    for (let j = 0; j < n; j++) y[j] = fine[j].y + off[j] * Math.tan(bankF(j));
+    this.dl = { n, off, P: LP, y, limit, pts };
+  }
+
+  // F1-game style chevrons: fixed to the track every DASH_EVERY metres, only
+  // drawn ahead of the car, coloured each frame from the car's own speed.
+  buildDashes() {
+    const { n, P: LP, y, limit, pts } = this.dl;
+    const s3 = new Float64Array(n + 1);          // 3D arc length along the line
+    for (let j = 0; j < n; j++) {
+      const q = (j + 1) % n;
+      s3[j + 1] = s3[j] + Math.hypot(LP[q].x - LP[j].x, y[q] - y[j], LP[q].z - LP[j].z);
     }
+    const len = s3[n];
+    const count = Math.max(8, Math.round(len / DASH_EVERY));
+    const sp = len / count;                      // even spacing, no seam at the line
+    const j0 = (this.startIndex * DL_SUB) % n;
+
+    this.dashM = new Float32Array(count * 16);
+    this.dashLimit = new Float32Array(count);
+    this.dashProg = new Float32Array(count);
+    const X = new THREE.Vector3(), Y = new THREE.Vector3(), Z = new THREE.Vector3();
+    let j = j0;
+    for (let k = 0; k < count; k++) {
+      let want = s3[j0] + k * sp; if (want >= len) want -= len;
+      while (!(s3[j] <= want && want < s3[j + 1])) j = (j + 1) % n;
+      const q = (j + 1) % n, f = (want - s3[j]) / Math.max(1e-6, s3[j + 1] - s3[j]);
+      const px = LP[j].x + (LP[q].x - LP[j].x) * f;
+      const pz = LP[j].z + (LP[q].z - LP[j].z) * f;
+      const py = y[j] + (y[q] - y[j]) * f + DASH_LIFT;
+      Z.set(LP[q].x - LP[j].x, y[q] - y[j], LP[q].z - LP[j].z).normalize();
+      const b = this.bank[Math.floor(j / DL_SUB)];
+      // local x = driver's left, tilted with the camber; y = road normal
+      X.set(-pts[j].nx * Math.cos(b), -Math.sin(b), -pts[j].nz * Math.cos(b));
+      X.addScaledVector(Z, -X.dot(Z)).normalize();
+      Y.crossVectors(Z, X);
+      this.dashM.set([X.x, X.y, X.z, 0, Y.x, Y.y, Y.z, 0, Z.x, Z.y, Z.z, 0, px, py, pz, 1], k * 16);
+      this.dashLimit[k] = limit[j] + (limit[q] - limit[j]) * f;
+      // centreline lap distance, which is what the car's progress is measured in
+      const ci = j / DL_SUB + f / DL_SUB, i0 = Math.floor(ci) % this.n, i1 = (i0 + 1) % this.n;
+      const seg = (i1 === 0 ? this.length : this.dist[i1]) - this.dist[i0];
+      const pr = this.lapProgress(this.dist[i0] + seg * (ci - Math.floor(ci)));
+      this.dashProg[k] = k === 0 ? 0 : (pr < this.dashProg[k - 1] - 1 ? pr + this.length : pr);
+    }
+
+    // show 1.3x the braking distance from top speed
+    let dist = 0;
+    for (let v = P.topSpeed; v > 0.5; v -= 0.25) dist += v * 0.25 / (brakeDecel(v) * SAFETY);
+    this.dashRange = dist * 1.3;
+
+    // shallow chevron pointing forward (+z), flat on y = 0
+    const w = DASH_W / 2, l = DASH_L / 2, c = DASH_NOTCH;
+    const v = [-w, -l, 0, -l + c, w, -l, w, l - c, 0, l, -w, l - c];
+    const pos = new Float32Array(18);
+    for (let i = 0; i < 6; i++) { pos[i * 3] = v[i * 2]; pos[i * 3 + 2] = v[i * 2 + 1]; }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setIndex([0, 1, 4, 0, 4, 5, 1, 2, 3, 1, 3, 4]);
+    const cap = Math.ceil(this.dashRange / sp) + 2;
+    const mesh = new THREE.InstancedMesh(geo,
+      new THREE.MeshBasicMaterial({ toneMapped: false, side: THREE.DoubleSide }), cap);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
+    mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    mesh.frustumCulled = false;   // instances move; the base bounds mean nothing
+    mesh.renderOrder = 2;
+    mesh.count = 0;
+    this.racingLineMesh = mesh;
+    this.group.add(mesh);
+  }
+
+  // Per frame: ratio = car speed / limit at each dash ahead. Green below 0.95,
+  // amber at 1.0, red above 1.05; the far 30% fades into the road colour.
+  updateRacingLine(lapDist, speed) {
+    const mesh = this.racingLineMesh;
+    if (!mesh || !mesh.visible) return;
+    const N = this.dashLimit.length, L = this.length, range = this.dashRange;
+    const prog = this.dashProg;
+    // first dash ahead of the car
+    let lo = 0, hi = N;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (prog[m] <= lapDist) lo = m + 1; else hi = m; }
+    const M = mesh.instanceMatrix.array, C = mesh.instanceColor.array;
+    const cap = mesh.instanceMatrix.count;
+    let out = 0;
+    for (let t = 0; t < N && out < cap; t++) {
+      const k = (lo + t) % N;
+      let d = prog[k] - lapDist;
+      if (d <= 0) d += L;
+      if (d > range) break;
+      const src = k * 16, dst = out * 16;
+      for (let e = 0; e < 16; e++) M[dst + e] = this.dashM[src + e];
+      const ratio = speed / Math.max(0.1, this.dashLimit[k]);
+      const toAmber = Math.min(1, Math.max(0, (ratio - 0.95) / 0.05));
+      const toRed = Math.min(1, Math.max(0, (ratio - 1.0) / 0.05));
+      const fade = Math.min(1, Math.max(0, (d / range - 0.7) / 0.3));
+      const o = out * 3;
+      C[o] = mixCh(C_GREEN.r, C_AMBER.r, C_RED.r, C_ROAD.r, toAmber, toRed, fade);
+      C[o + 1] = mixCh(C_GREEN.g, C_AMBER.g, C_RED.g, C_ROAD.g, toAmber, toRed, fade);
+      C[o + 2] = mixCh(C_GREEN.b, C_AMBER.b, C_RED.b, C_ROAD.b, toAmber, toRed, fade);
+      out++;
+    }
+    mesh.count = out;
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.instanceColor.needsUpdate = true;
   }
 
   buildKerbs() {
@@ -570,9 +663,8 @@ export class Track {
     for (const s of [-1, 1]) {
       const inn = [], out = [];
       for (let i = 0; i < n; i++) {
-        const p = this.pos[i], r = this.right[i];
-        inn.push(new THREE.Vector3().copy(p).addScaledVector(r, s * (hw - 0.15)));
-        out.push(new THREE.Vector3().copy(p).addScaledVector(r, s * (hw + 1.3)));
+        inn.push(this.at(i, s * (hw - 0.15)));
+        out.push(this.at(i, s * (hw + 1.3)));
       }
       // kerb only where the corner turns toward this side (the apex side)
       const active = (j) => (s > 0 ? this.curv[j] < -CURB_CURV : this.curv[j] > CURB_CURV);
@@ -652,11 +744,12 @@ export class Track {
     const offset = dx * r.x + dz * r.z;
     const j = (i + (along >= 0 ? 1 : -1) + this.n) % this.n;
     const f = Math.min(1, Math.abs(along) / SPACING);
-    const surfaceY = c.y + (this.pos[j].y - c.y) * f;
+    const bank = this.bank[i] + (this.bank[j] - this.bank[i]) * f;
+    const surfaceY = c.y + (this.pos[j].y - c.y) * f + offset * Math.tan(bank);
     let s = this.dist[i] + along;
     if (s < 0) s += this.length;
     if (s >= this.length) s -= this.length;
-    return { i, offset, s, along, surfaceY };
+    return { i, offset, s, along, surfaceY, bank };
   }
 
   // metres travelled since the start/finish line
@@ -723,10 +816,11 @@ export class Track {
   // Height of the ground `clear` metres outside the barrier beside sample `i`.
   // Piecewise linear over TERRAIN so the rendered ribbons and the props standing
   // on them agree exactly.
-  terrainY(clear, i) {
+  terrainY(clear, i, side = 0) {
     // -0.15 is the barrier foot (see wallL/wallR), so the runoff strip, the
     // apron and the bottom of the wall all land on exactly the same height.
-    const base = this.pos[i].y - 0.15;
+    // On a banked corner the barrier foot is raised/lowered with the road.
+    const base = this.pos[i].y - 0.15 + side * this.wallDist * Math.tan(this.bank[i]);
     if (clear <= 0) return base;
     const land = this.land[i];
     const k = this.reach[i] / TERRAIN_MAX;
@@ -737,73 +831,6 @@ export class Track {
     const f = clear >= b ? 1 : (b - a < 1e-4 ? 1 : (clear - a) / (b - a));
     const tl = l0 + (l1 - l0) * f, tg = g0 + (g1 - g0) * f;
     return base + (land - base) * tl + (this.groundY - land) * tg;
-  }
-
-  // Ideal speed at every point of the racing line, at the car's real limits.
-  // Backward pass = braking, forward pass = traction.
-  buildSpeedProfile() {
-    const n = this.n;
-    const grip = P.gripOn * 0.96, brake = P.brakeAccel * 0.9, top = P.topSpeed;
-    const ds = new Float32Array(n);
-    for (let i = 0; i < n; i++) ds[i] = this.line[i].distanceTo(this.line[(i + 1) % n]);
-    const v = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      // grip rises with speed, so solve v^2 = g(1 + a v^2)/k rather than v = sqrt(g/k)
-      const k = Math.max(this.lineCurv[i], 1e-5);
-      const denom = k - grip * P.aeroGrip;
-      v[i] = denom <= 1e-9 ? top : Math.min(top, Math.sqrt(grip / denom));
-    }
-    for (let pass = 0; pass < 2; pass++) {
-      for (let i = n - 1; i >= 0; i--) {
-        const j = (i + 1) % n;
-        v[i] = Math.min(v[i], Math.sqrt(v[j] * v[j] + 2 * brake * ds[i]));
-      }
-      for (let i = 0; i < n; i++) {
-        const h = (i - 1 + n) % n;
-        const a = P.engineAccel * Math.max(0.15, 1 - v[h] / top);
-        v[i] = Math.min(v[i], Math.sqrt(v[h] * v[h] + 2 * a * ds[h]));
-      }
-    }
-    this.lineSpeed = v;
-  }
-
-  // Recolour for the driver's current speed. The baked action colour is the
-  // base - it already puts red in the braking zone ahead of every corner
-  // regardless of what the driver is doing - and on top of that anything being
-  // arrived at too fast is forced red, so the line also reacts to being
-  // overdriven instead of only describing the track.
-  //
-  // ponytail: recolours the whole ribbon each frame (~31k floats on Spa). The
-  // override can only ever reach one braking distance ahead, so if this shows
-  // up on a profile, narrow it to that window with col.addUpdateRange().
-  updateRacingLine(lapDist, speed) {
-    const mesh = this.racingLineMesh;
-    if (!mesh || !mesh.visible) return;
-    const n = this.n, M = this.lineProg.length;
-    const brake = P.brakeAccel * 0.85;
-    const col = mesh.geometry.attributes.color, arr = col.array;
-    const c = [0, 0, 0];
-    for (let q = 0; q < M; q++) {
-      const i = Math.floor(q / LINE_SUB) % n;
-      actionColor(this.lineAccel[i], c);
-      let d = this.lineProg[q] - lapDist;
-      if (d < 0) d += this.length;
-      // vMax = the fastest you could be going right now and still make that
-      // point. Past it, you are late on the brakes.
-      if (d < 260) {
-        const allow = this.lineSpeed[i];
-        const vMax = Math.sqrt(allow * allow + 2 * brake * d);
-        if (speed > vMax) {
-          const f = Math.min(1, (speed - vMax) / 6);
-          for (let t = 0; t < 3; t++) c[t] += (LINE_RED[t] - c[t]) * f;
-        }
-      }
-      const o = q * 6;
-      arr[o] = arr[o + 3] = c[0];
-      arr[o + 1] = arr[o + 4] = c[1];
-      arr[o + 2] = arr[o + 5] = c[2];
-    }
-    col.needsUpdate = true;
   }
 
   // Where car `k` (0 = pole) sits on the grid: metres before the line, and how

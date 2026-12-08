@@ -65,7 +65,7 @@ export function buildScenery(track) {
     ds = Math.min(ds, track.n - ds);
     if (ds < 34 && clear < 62) continue;
     if (clear > track.reach[f.i] * 1.05) continue;   // out on the flat ground plane
-    p.y = track.terrainY(clear, f.i);
+    p.y = track.terrainY(clear, f.i, Math.sign(f.offset));
     free.push({ p, clear });
   }
   // shuffle once, then consume in order - no index aliasing, no stacked props

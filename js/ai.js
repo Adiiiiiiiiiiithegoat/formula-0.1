@@ -1,5 +1,5 @@
 import * as THREE from './vendor/three.module.js';
-import { P } from './car.js';
+import { P, brakeDecel, driveAccel } from './car.js';
 
 // Uniform per-difficulty pace. Applied identically to every AI car — no team
 // tiers, and deliberately no rubber-banding: this is a flat baseline.
@@ -86,13 +86,13 @@ export class AIDriver {
 
     // --- speed target from upcoming racing-line curvature -------------------
     const grip = P.gripOn * this.pace * GRIP_MARGIN;
-    const brake = P.brakeAccel * this.pace * BRAKE_MARGIN;
+    const brakeK = this.pace * BRAKE_MARGIN;
     let target = TOP * Math.min(1, this.pace + 0.03);
     for (let d = 0; d <= 170; d += 5) {
       const i = track.indexAtLapDist(prog + d);
       const k = Math.max(track.lineCurv[i], 1e-5);
       const vAllow = cornerSpeed(k, grip);
-      const vNow = Math.sqrt(vAllow * vAllow + 2 * brake * d);
+      const vNow = Math.sqrt(vAllow * vAllow + 2 * brakeDecel(vAllow) * brakeK * d);
       target = Math.min(target, vNow);
     }
     if (this.mistake > 0) target *= 0.82;
@@ -106,7 +106,7 @@ export class AIDriver {
     }
 
     // throttle that merely holds the current speed against drag + rolling loss
-    const hold = THREE.MathUtils.clamp((P.dragOn * speed * speed + P.rollOn) / P.engineAccel, 0, 1);
+    const hold = THREE.MathUtils.clamp((P.dragOn * speed * speed + P.rollOn) / driveAccel(speed), 0, 1);
     let throttle = 0, brk = 0;
     if (speed < target - 0.6) throttle = THREE.MathUtils.clamp((target - speed) / 4, hold, 1);
     else if (speed > target + 1.2) brk = THREE.MathUtils.clamp((speed - target) / 7, 0.15, 1);
@@ -203,27 +203,26 @@ export class AIDriver {
 export function estimateLapTime(track, pace) {
   const n = track.n;
   const grip = P.gripOn * pace * GRIP_MARGIN;
-  const brake = P.brakeAccel * pace * BRAKE_MARGIN;
   const top = TOP * Math.min(1, pace + 0.03);
   const ds = new Float32Array(n);
   for (let i = 0; i < n; i++) ds[i] = track.line[i].distanceTo(track.line[(i + 1) % n]);
 
   const v = new Float32Array(n);
-  for (let i = 0; i < n; i++) v[i] = cornerSpeed(Math.max(track.lineCurv[i], 1e-5), grip);
+  for (let i = 0; i < n; i++) v[i] = Math.min(top, cornerSpeed(Math.max(track.lineCurv[i], 1e-5), grip));
   for (let pass = 0; pass < 2; pass++) {
     for (let k = n - 1; k >= 0; k--) {       // braking limit
       const i = k, j = (i + 1) % n;
-      v[i] = Math.min(v[i], Math.sqrt(v[j] * v[j] + 2 * brake * ds[i]));
+      v[i] = Math.min(v[i], Math.sqrt(v[j] * v[j] + 2 * brakeDecel(v[j]) * pace * BRAKE_MARGIN * ds[i]));
     }
     for (let k = 0; k < n; k++) {            // traction limit
       const i = k, h = (i - 1 + n) % n;
-      const a = P.engineAccel * pace * Math.max(0.15, 1 - v[h] / top);
+      const a = Math.max(0.3, driveAccel(v[h]) * pace - P.dragOn * v[h] * v[h] - P.rollOn);
       v[i] = Math.min(v[i], Math.sqrt(v[h] * v[h] + 2 * a * ds[h]));
     }
   }
   let t = 0;
   for (let i = 0; i < n; i++) t += ds[i] / Math.max(4, (v[i] + v[(i + 1) % n]) / 2);
-  // The quasi-static pass is a little pessimistic against what the AI actually
-  // laps in; calibrated against the headless sim so grid times match race pace.
-  return t * 0.945;
+  // Checked against the headless sim: matches the Hard AI's laps within ~0.5%,
+  // so grid times match race pace with no correction factor.
+  return t;
 }

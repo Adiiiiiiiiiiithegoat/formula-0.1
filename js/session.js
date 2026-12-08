@@ -48,6 +48,23 @@ export class Session {
     this.setupPhase();
     this.track.setRacingLineVisible(store.settings.racingLine);
     this.snapCamera();
+    this.wrongWay = 0;
+    this.debugView = null;
+    // Debug: f01.place(lapMetres, kmh) parks the car on the racing line there
+    // and colours the line as if it were doing `kmh`; f01.release() drives on.
+    globalThis.f01 = {
+      place: (d, kmh) => {
+        const T = this.track, i = T.indexAtLapDist(d);
+        this.player.pos.copy(T.at(i, T.dl.off[i * 2]));
+        this.player.yaw = Math.atan2(T.tan[i].x, T.tan[i].z);
+        this.player.vel.set(0, 0, 0);
+        this.player.hint = i;
+        this.debugView = { kmh };
+        this.player.update(0, { throttle: 0, brake: 0, steer: 0 }, true);
+        this.snapCamera();
+      },
+      release: () => { this.debugView = null; },
+    };
   }
 
   // --- setup ---------------------------------------------------------------
@@ -183,8 +200,9 @@ export class Session {
     }
 
     // a jump start does not hold you on the grid - you go, and you take the penalty
-    const hold = frozen && !this.falseStart;
+    const hold = (frozen && !this.falseStart) || !!this.debugView;
     this.player.update(dt, hold ? input : this.mapInput(rawInput, false), hold);
+    this.checkWrongWay(dt);
 
     const ready = this.phase === 'green' || this.phase === 'finished';
     this.stepAI(dt, ready);
@@ -192,7 +210,7 @@ export class Session {
     this.updatePhase(dt);
     this.track.updateRacingLine(
       this.track.lapProgress(this.player.frameInfo.s),
-      Math.max(0, this.player.vel.dot(this.player.forward)));
+      this.debugView ? this.debugView.kmh / 3.6 : Math.max(0, this.player.vel.dot(this.player.forward)));
     this.updateTiming(dt);
     this.updateCamera(dt);
     this.updateAudio();
@@ -474,6 +492,21 @@ export class Session {
   }
 
   // --- hud -----------------------------------------------------------------
+
+  // Driving the wrong way round for 5 s puts you back on the line, facing
+  // the right way. Reversing a few metres out of a gravel trap does not count.
+  checkWrongWay(dt) {
+    const p = this.player, along = p.vel.dot(this.track.tan[p.frameInfo.i]);
+    if (along < -2) this.wrongWay += dt;
+    else this.wrongWay = Math.max(0, this.wrongWay - dt * 2);
+    if (this.wrongWay > 1) this.flash('WRONG WAY', 0.3);
+    if (this.wrongWay > 5) {
+      p.resetToLine();
+      this.lapValid = false;
+      this.wrongWay = 0;
+      this.flash('RESET: WRONG WAY', 2);
+    }
+  }
 
   flash(msg, dur = 2) { this.message = msg; this.messageUntil = this.time + dur; }
 
