@@ -130,6 +130,7 @@ export class Track {
     const wantCW = (def.dir || 'cw') === 'cw';
     const mx = ((-area > 0) === wantCW) ? -1 : 1;
     this.direction = wantCW ? 'cw' : 'ccw';
+    this.mx = mx; this.sc = sc;   // scenery.js maps OSM surroundings through the same transform
     const ctrl = def.points.map(p => new THREE.Vector3(p[0] * sc * mx, p[1] * ys, p[2] * sc));
     // Hand corrections where SRTM's 30 m grid flattens a famous climb: between
     // [from, to] lap metres the height is reshaped onto a smootherstep between

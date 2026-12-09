@@ -33,6 +33,13 @@
 - [x] Screenshot-check the five Spa scenarios
 - [x] Switch the AI onto the new line (Hard now ~1% off real pole)
 
+## Real surroundings
+- [x] Build script: OSM buildings, woods, scrub, water, sand, sea per circuit (Overpass)
+- [x] Render them in scenery.js, themed props as fallback
+- [x] Node check: no buildings on the road, track not in the sea
+- [x] Build data for all seven circuits
+- [ ] Look at each circuit in the browser and tune colours/density
+
 ## Release
 - [x] Live on GitHub Pages with README, screenshots and licence credits
 - [x] Live on Vercel (formula-0-1.vercel.app), auto-deploys from main

@@ -92,13 +92,162 @@ export function buildScenery(track) {
     let relief = 0;
     for (const p of track.pos) relief = Math.max(relief, p.y);
     if (relief > 25 && theme !== 'city' && theme !== 'marina') addMountains(g, rand, cx, cz, radius, gy);
+  }
+  // The real surroundings from OpenStreetMap (tools/build-surroundings.mjs). They
+  // arrive a moment after the track; the old generated themes are the fallback.
+  const themed = () => {
+    if (!free.length) return;
     if (theme === 'forest' || theme === 'grass' || theme === 'hills') addWoodland(g, rand, take, theme, density);
     if (theme === 'dunes') addDunes(g, rand, take, density);
     if (theme === 'city' || theme === 'marina') addTownscape(g, rand, take, theme, cx, cz, radius, gy, density);
-  }
+  };
+  fetch(`data/surroundings/${def.id}.json`)
+    .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(data => addRealSurroundings(g, track, data, rand))
+    .catch(e => { console.warn("surroundings:", e); themed(); });
 
   g.add(buildStartArea(track));
   return { group: g, bounds: { cx, cz, radius, groundY: gy } };
+}
+
+// --- real surroundings (OpenStreetMap) ---------------------------------------
+
+function addRealSurroundings(g, track, data, rand) {
+  const k = track.sc || 1, mx = (track.mx || 1) * k;
+  const ring = (flat, from = 0) => {
+    const r = [];
+    for (let i = from; i < flat.length; i += 2) r.push(new THREE.Vector2(flat[i] * mx, flat[i + 1] * k));
+    return r;
+  };
+  const P = new THREE.Vector3();
+  // no search hint: a local search can latch onto the wrong stretch where two parts of a lap run close
+  // ground height and distance outside the barrier, the same way the props are placed
+  const probe = (x, z) => {
+    P.set(x, 0, z);
+    const f = track.frame(P);
+    const clear = Math.abs(f.offset) - track.wallDist;
+    return { clear, y: clear <= 0 ? f.surfaceY : track.terrainY(clear, f.i, Math.sign(f.offset)) };
+  };
+  const inside = (r, x, z) => {
+    let c = false;
+    for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+      if ((r[i].y > z) !== (r[j].y > z) && x < (r[j].x - r[i].x) * (z - r[i].y) / (r[j].y - r[i].y) + r[i].x) c = !c;
+    }
+    return c;
+  };
+
+  // one merged, vertex-coloured mesh per kind keeps thousands of shapes to a few draw calls
+  const merged = () => ({ pos: [], col: [] });
+  const tri = (m, c, ...v) => { for (const p of v) { m.pos.push(p.x, p.y, p.z); m.col.push(c.r, c.g, c.b); } };
+  const flatPoly = (m, r, y, c) => {
+    for (const [a, b, d] of THREE.ShapeUtils.triangulateShape(r, [])) {
+      tri(m, c, new THREE.Vector3(r[a].x, y, r[a].y), new THREE.Vector3(r[b].x, y, r[b].y), new THREE.Vector3(r[d].x, y, r[d].y));
+    }
+  };
+  const finish = (m, extra = {}) => {
+    if (!m.pos.length) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(m.pos, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(m.col, 3));
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide, ...extra }));
+    mesh.frustumCulled = false;
+    g.add(mesh);
+  };
+
+  // sea: OSM only has a coastline, so the build script rasterised the sea side
+  const flats = merged();
+  if (data.sea) {
+    const { x0, z0, cell, runs } = data.sea, c = new THREE.Color(0x2f8fbf), y = track.groundY + 0.3;
+    for (let i = 0; i < runs.length; i += 3) {
+      const za = (z0 + runs[i] * cell) * k, zb = za + cell * k;
+      const xa = (x0 + runs[i + 1] * cell) * mx, xb = (x0 + runs[i + 2] * cell) * mx;
+      const A = new THREE.Vector3(xa, y, za), B = new THREE.Vector3(xb, y, za), C = new THREE.Vector3(xb, y, zb), D = new THREE.Vector3(xa, y, zb);
+      tri(flats, c, A, B, C); tri(flats, c, A, C, D);
+    }
+  }
+  const layer = (list, color, lift) => {
+    const c = new THREE.Color(color);
+    for (const f of list) {
+      const r = ring(f);
+      let x = 0, z = 0;
+      for (const v of r) { x += v.x; z += v.y; }
+      flatPoly(flats, r, probe(x / r.length, z / r.length).y + lift, c);
+    }
+  };
+  layer(data.sand || [], 0xdcca95, 0.12);
+  layer(data.water || [], 0x3b93c4, 0.3);
+  finish(flats);
+
+  // buildings, extruded to their OSM height (or a guess from levels and type)
+  const walls = merged();
+  const town = [0xe8d9bd, 0xdcc7a6, 0xf0e4d0, 0xcbb894, 0xe6cfae, 0xdfe6ec, 0xcfd8e0].map(h => new THREE.Color(h));
+  const roofC = new THREE.Color(0xa8654a), flatRoof = new THREE.Color(0xb9b4ab), stand = new THREE.Color(0x2b6fd4);
+  for (const b of data.b || []) {
+    const r = ring(b, 2);
+    let lo = Infinity, hi = -Infinity, ok = true;
+    for (const v of r) {
+      const q = probe(v.x, v.y);
+      if (q.clear < 1) { ok = false; break; }   // estimated widths can put a pit building on the road
+      lo = Math.min(lo, q.y); hi = Math.max(hi, q.y);
+    }
+    if (!ok) continue;
+    const y0 = lo - 1, y1 = hi + b[0];         // sunk into slopes rather than floating on them
+    const wc = b[1] ? stand : town[(rand() * town.length) | 0];
+    for (let i = 0; i < r.length; i++) {
+      const a = r[i], c = r[(i + 1) % r.length];
+      const A = new THREE.Vector3(a.x, y0, a.y), B = new THREE.Vector3(c.x, y0, c.y);
+      const C = new THREE.Vector3(c.x, y1, c.y), D = new THREE.Vector3(a.x, y1, a.y);
+      tri(walls, wc, A, B, C); tri(walls, wc, A, C, D);
+    }
+    flatPoly(walls, r, y1, b[0] <= 7 ? roofC : flatRoof);
+  }
+  finish(walls);
+
+  // woods and scrub: trees scattered inside each polygon, kept off the circuit
+  const plant = (list, perM2, cap) => {
+    const areas = list.map(f => Math.abs(THREE.ShapeUtils.area(ring(f))));
+    const total = areas.reduce((a, b) => a + b, 0);
+    const per = Math.min(perM2, cap / Math.max(total, 1));   // thin out the biggest forests
+    const spots = [];
+    list.forEach((f, n) => {
+      const r = ring(f);
+      let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+      for (const v of r) { x0 = Math.min(x0, v.x); x1 = Math.max(x1, v.x); z0 = Math.min(z0, v.y); z1 = Math.max(z1, v.y); }
+      const want = Math.round(areas[n] * per);
+      for (let tries = 0, got = 0; got < want && tries < want * 6; tries++) {
+        const x = x0 + rand() * (x1 - x0), z = z0 + rand() * (z1 - z0);
+        if (!inside(r, x, z)) continue;
+        const q = probe(x, z);
+        if (q.clear < 10) continue;
+        spots.push(new THREE.Vector3(x, q.y, z)); got++;
+      }
+    });
+    return spots;
+  };
+  const trees = plant(data.wood || [], 1 / 90, 14000);
+  if (trees.length) {
+    const N = trees.length;
+    const trunk = instanced(new THREE.CylinderGeometry(0.32, 0.5, 1, 5), lam(0x5b4632), N);
+    const pine = instanced(new THREE.ConeGeometry(1, 1, 7, 2), lam(0x2c6f33), N);
+    const broad = instanced(new THREE.IcosahedronGeometry(1, 1), lam(0x3f9440), N);
+    for (const b of trees) {
+      const h = 9 + rand() * 12, w = h * (0.3 + rand() * 0.16);
+      place(trunk, new THREE.Vector3(b.x, b.y + h * 0.2, b.z), new THREE.Vector3(1, h * 0.4, 1), 0);
+      if (rand() < 0.5) place(pine, new THREE.Vector3(b.x, b.y + h * 0.66, b.z), new THREE.Vector3(w, h, w), rand() * 6.28);
+      else place(broad, new THREE.Vector3(b.x, b.y + h * 0.72, b.z), new THREE.Vector3(w * 1.5, w * 1.35, w * 1.5), rand() * 6.28);
+    }
+    g.add(trunk); g.add(pine); g.add(broad);
+  }
+  const shrubs = plant(data.scrub || [], 1 / 60, 3000);
+  if (shrubs.length) {
+    const bush = instanced(new THREE.IcosahedronGeometry(1, 1), lam(0x6f8f45), shrubs.length);
+    for (const b of shrubs) {
+      const s = 0.8 + rand() * 1.4;
+      place(bush, new THREE.Vector3(b.x, b.y + s * 0.4, b.z), new THREE.Vector3(s * 1.5, s, s * 1.5), rand() * 6.28);
+    }
+    g.add(bush);
+  }
 }
 
 // --- backdrop ---------------------------------------------------------------

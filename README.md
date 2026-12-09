@@ -159,6 +159,15 @@ the line you see, drives the same solved racing line.
 
 Track *widths* are the one hand-set parameter; those are estimates, not surveyed.
 
+**Surroundings** are real too. `tools/build-surroundings.mjs` recovers each
+circuit's projection origin (fitting the source trace back onto `tracks.js`, within
+~1 m), then pulls everything within 700 m from OpenStreetMap via the Overpass API:
+buildings extruded to their tagged height or level count, woods planted with trees,
+scrub, lakes, sand, and the sea, rasterised from the coastline. The result lives in
+`data/surroundings/<id>.json`; `node tools/check-surroundings.mjs` checks that no
+building lands on the road. A circuit without that file falls back to generated
+scenery.
+
 ## Project layout
 
 ```
@@ -172,12 +181,14 @@ js/
   tracks.js           generated circuit geometry (see above)
   car.js              shared physics parameters + the car model
   ai.js               pure-pursuit AI driver, difficulty pace, lap-time estimator
-  scenery.js          per-theme low-poly props, grandstands, start lights
+  scenery.js          OSM surroundings (or themed props), grandstands, start lights
   podium.js           the top-three celebration scene
   audio.js            procedural Web Audio engine + music playback
   ui.js               menus, results tables, HUD and minimap drawing
   storage.js          localStorage
   vendor/             three.js r160
+data/surroundings/    real buildings, woods, water, sea per circuit (generated)
+tools/                build + check scripts for the surroundings
 docs/img/             screenshots
 ```
 
@@ -229,6 +240,8 @@ Third-party content that is *not* MIT:
   [bacinger/f1-circuits](https://github.com/bacinger/f1-circuits), licensed
   **ODbL v1.0**, © OpenStreetMap contributors. Elevation derived from NASA SRTM 30 m
   sampled via [opentopodata.org](https://www.opentopodata.org/).
+- **`data/surroundings/`** — buildings, land cover, water and coastline derived from
+  OpenStreetMap via the Overpass API, **ODbL v1.0**, © OpenStreetMap contributors.
 - **`js/vendor/three.module.js`** — [three.js](https://github.com/mrdoob/three.js)
   r160, MIT, © 2010–2023 three.js authors.
 
