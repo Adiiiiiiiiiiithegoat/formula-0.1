@@ -202,3 +202,6 @@ table.results td.t { font-family: var(--mono); text-align: right; white-space: n
   #hud-speed b { font-size: 30px; }
   .panel { padding: 20px 18px; }
 }
+
+/* gamepad menu focus */
+button:focus-visible, input[type=range]:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }

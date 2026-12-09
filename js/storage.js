@@ -5,6 +5,7 @@ const DEFAULTS = {
   bestLaps: {},        // trackId -> seconds
   gpHistory: [],       // most recent first
   bestTraces: {},      // trackId -> per-bucket split times for the delta panel
+  lapRules: 2,         // bumped when lap validation changes; older records are dropped
 };
 
 function load() {
@@ -12,11 +13,14 @@ function load() {
     const raw = localStorage.getItem(KEY);
     if (!raw) return structuredClone(DEFAULTS);
     const d = JSON.parse(raw);
+    // laps saved before v2 had no track-limit or shortcut checks, so they can't be trusted
+    const fresh = (d.lapRules || 1) < DEFAULTS.lapRules;
     return {
       settings: { ...DEFAULTS.settings, ...(d.settings || {}) },
-      bestLaps: d.bestLaps || {},
+      lapRules: DEFAULTS.lapRules,
+      bestLaps: fresh ? {} : d.bestLaps || {},
       gpHistory: Array.isArray(d.gpHistory) ? d.gpHistory : [],
-      bestTraces: d.bestTraces || {},
+      bestTraces: fresh ? {} : d.bestTraces || {},
     };
   } catch {
     return structuredClone(DEFAULTS);

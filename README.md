@@ -87,9 +87,13 @@ Everything persists in `localStorage`: best laps, recent race results, settings.
 | `Esc` | Pause — resume, restart, or quit to menu |
 
 **PS4 / PS5 / Xbox controller:** R2 throttle, L2 brake (both analog), left stick
-steer, Triangle reset, Options pause. Menus still need mouse or keyboard.
+steer, Triangle reset, Options pause. In menus the d-pad or left stick moves
+between buttons, Cross selects and Circle goes back.
 
 Drive the wrong way round for five seconds and you are put back on the line.
+
+A lap only counts if you drove it: all four wheels past the white line, a
+shortcut, reversing over the line or a reset all invalidate it.
 
 Click once on the page before expecting sound; browsers block audio until a user
 gesture.
@@ -162,8 +166,10 @@ Track *widths* are the one hand-set parameter; those are estimates, not surveyed
 **Surroundings** are real too. `tools/build-surroundings.mjs` recovers each
 circuit's projection origin (fitting the source trace back onto `tracks.js`, within
 ~1 m), then pulls everything within 700 m from OpenStreetMap via the Overpass API:
-buildings extruded to their tagged height or level count, woods planted with trees,
-scrub, lakes, sand, and the sea, rasterised from the coastline. The result lives in
+buildings with windows at their tagged height or storey count (pitched roofs on
+houses, raked grandstands, footbridges over the track), woods, mapped trees and tree
+rows, fences, walls and hedges, lakes, the sea rasterised from the coastline, and a
+4 m ground-cover grid of roads, car parks, fields, parks, gravel and paths. The result lives in
 `data/surroundings/<id>.json`; `node tools/check-surroundings.mjs` checks that no
 building lands on the road. A circuit without that file falls back to generated
 scenery.

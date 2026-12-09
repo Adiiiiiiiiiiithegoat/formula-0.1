@@ -322,7 +322,9 @@ export class Car {
     const prog = this.track.lapProgress(f.s);
     const L = this.track.length;
     if (this.prevProgress > L * 0.85 && prog < L * 0.15) { this.lap++; this.justCrossedLine = true; }
-    else if (this.prevProgress < L * 0.15 && prog > L * 0.85) { this.lap--; }
+    else if (this.prevProgress < L * 0.15 && prog > L * 0.85) { this.lap--; this.cut = true; }   // backed over the line
+    // a jump of more than 40 m in one frame is a shortcut or a teleport, not driving
+    else if (this.prevProgress != null && Math.abs(prog - this.prevProgress) > 40) this.cut = true;
     this.prevProgress = prog;
     this.totalDist = this.lap * L + prog;
   }

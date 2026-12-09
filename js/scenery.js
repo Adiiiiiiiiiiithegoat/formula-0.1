@@ -112,6 +112,27 @@ export function buildScenery(track) {
 
 // --- real surroundings (OpenStreetMap) ---------------------------------------
 
+// Ground cover classes from tools/build-surroundings.mjs (LAND), index -> colour
+const LAND_COL = [0, 0xc4b870, 0x74ae4a, 0xb3afa4, 0xa5a199, 0x5b5e63, 0x4a4d52, 0xb59f78, 0xcdc3ab, 0xdccb96, 0x41723a, 0x8f8a80, 0xa29f98]
+  .map(h => new THREE.Color(h));
+
+// Walls get a repeating window grid; vertex colour tints the white parts.
+function windowTexture() {
+  if (typeof document === 'undefined') return null;   // node checks build scenery without a canvas
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0, 0, 64, 64);
+  x.fillStyle = '#56687a'; x.fillRect(14, 16, 36, 32);
+  x.fillStyle = '#7d93a8'; x.fillRect(14, 16, 36, 6);
+  x.fillStyle = '#eef1f4'; x.fillRect(31, 16, 2, 32);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
+}
+
 function addRealSurroundings(g, track, data, rand) {
   const k = track.sc || 1, mx = (track.mx || 1) * k;
   const ring = (flat, from = 0) => {
@@ -119,14 +140,47 @@ function addRealSurroundings(g, track, data, rand) {
     for (let i = from; i < flat.length; i += 2) r.push(new THREE.Vector2(flat[i] * mx, flat[i + 1] * k));
     return r;
   };
-  const P = new THREE.Vector3();
-  // no search hint: a local search can latch onto the wrong stretch where two parts of a lap run close
-  // ground height and distance outside the barrier, the same way the props are placed
+
+  // Ground height and distance outside the barrier at any point, matching how the
+  // terrain ribbons are built. Nearest sample comes from a bucket grid: a full scan
+  // per point is far too slow for the hundred thousand ground vertices.
+  const B = 60, buckets = new Map();
+  track.pos.forEach((p, i) => {
+    const key = Math.floor(p.x / B) * 65536 + Math.floor(p.z / B);
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(i);
+  });
+  const FAR = { clear: 1e9, y: track.groundY };
   const probe = (x, z) => {
-    P.set(x, 0, z);
-    const f = track.frame(P);
-    const clear = Math.abs(f.offset) - track.wallDist;
-    return { clear, y: clear <= 0 ? f.surfaceY : track.terrainY(clear, f.i, Math.sign(f.offset)) };
+    const bx = Math.floor(x / B), bz = Math.floor(z / B);
+    let best = -1, bestD = Infinity;
+    for (let r = 0; r <= 7; r++) {
+      if (best >= 0 && (r - 1) * B > Math.sqrt(bestD)) break;
+      for (let i = -r; i <= r; i++) for (let j = -r; j <= r; j++) {
+        if (Math.max(Math.abs(i), Math.abs(j)) !== r) continue;
+        const list = buckets.get((bx + i) * 65536 + bz + j);
+        if (list) for (const n of list) {
+          const p = track.pos[n], d = (p.x - x) ** 2 + (p.z - z) ** 2;
+          if (d < bestD) { bestD = d; best = n; }
+        }
+      }
+    }
+    if (best < 0) return FAR;
+    const c = track.pos[best], rt = track.right[best];
+    const offset = (x - c.x) * rt.x + (z - c.z) * rt.z;
+    const clear = Math.abs(offset) - track.wallDist;
+    return { clear, y: clear <= 0 ? c.y : track.terrainY(clear, best, Math.sign(offset)) };
+  };
+  // A footprint is dropped if any point along its edges is on the circuit: a big
+  // rectangle can have every corner clear and still span the road. Also catches
+  // pit buildings that the estimated track widths put on the tarmac.
+  const crossesTrack = (r) => {
+    for (let i = 0; i < r.length; i++) {
+      const a = r[i], c = r[(i + 1) % r.length], n = Math.max(1, Math.ceil(a.distanceTo(c) / 3));
+      // on the tarmac itself, not merely in the (estimated) runoff
+      for (let s = 0; s < n; s++) if (probe(a.x + (c.x - a.x) * s / n, a.y + (c.y - a.y) * s / n).clear < 1 - track.runoff) return true;
+    }
+    return false;
   };
   const inside = (r, x, z) => {
     let c = false;
@@ -137,11 +191,13 @@ function addRealSurroundings(g, track, data, rand) {
   };
 
   // one merged, vertex-coloured mesh per kind keeps thousands of shapes to a few draw calls
-  const merged = () => ({ pos: [], col: [] });
+  const merged = () => ({ pos: [], col: [], uv: [] });
+  const V = (x, y, z) => new THREE.Vector3(x, y, z);
   const tri = (m, c, ...v) => { for (const p of v) { m.pos.push(p.x, p.y, p.z); m.col.push(c.r, c.g, c.b); } };
   const flatPoly = (m, r, y, c) => {
+    const ys = typeof y === 'function' ? r.map(y) : null;
     for (const [a, b, d] of THREE.ShapeUtils.triangulateShape(r, [])) {
-      tri(m, c, new THREE.Vector3(r[a].x, y, r[a].y), new THREE.Vector3(r[b].x, y, r[b].y), new THREE.Vector3(r[d].x, y, r[d].y));
+      tri(m, c, V(r[a].x, ys ? ys[a] : y, r[a].y), V(r[b].x, ys ? ys[b] : y, r[b].y), V(r[d].x, ys ? ys[d] : y, r[d].y));
     }
   };
   const finish = (m, extra = {}) => {
@@ -149,62 +205,120 @@ function addRealSurroundings(g, track, data, rand) {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(m.pos, 3));
     geo.setAttribute('color', new THREE.Float32BufferAttribute(m.col, 3));
+    if (m.uv.length) geo.setAttribute('uv', new THREE.Float32BufferAttribute(m.uv, 2));
     geo.computeVertexNormals();
     const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide, ...extra }));
     mesh.frustumCulled = false;
     g.add(mesh);
   };
 
-  // sea: OSM only has a coastline, so the build script rasterised the sea side
+  // --- ground cover: roads, car parks, fields, gravel, paths, painted onto the terrain
+  if (data.land) {
+    const { x0, z0, cell, w, runs } = data.land, m = merged();
+    const corners = new Map();
+    const corner = (row, c) => {
+      const key = row * (w + 1) + c;
+      let q = corners.get(key);
+      if (!q) { q = probe((x0 + c * cell) * mx, (z0 + row * cell) * k); corners.set(key, q); }
+      return q;
+    };
+    const tint = new THREE.Color();
+    for (let i = 0; i < runs.length; i += 4) {
+      const row = runs[i], c1 = runs[i + 2], base = LAND_COL[runs[i + 3]];
+      if (!base) continue;
+      for (let c = runs[i + 1]; c < c1;) {
+        // full cell resolution near the circuit, where the terrain bends; coarser beyond
+        const step = corner(row, c).clear > 80 ? Math.min(6, c1 - c) : 1;
+        const e = c + step;
+        const q = [corner(row, c), corner(row, e), corner(row + 1, e), corner(row + 1, c)];
+        if (q.every(v => v.clear > 0.6)) {
+          tint.copy(base).multiplyScalar(0.93 + rand() * 0.12);   // a little mottling, so areas don't read as flat paint
+          const xa = (x0 + c * cell) * mx, xb = (x0 + e * cell) * mx, za = (z0 + row * cell) * k, zb = za + cell * k;
+          const A = V(xa, q[0].y + 0.12, za), Bv = V(xb, q[1].y + 0.12, za), C = V(xb, q[2].y + 0.12, zb), D = V(xa, q[3].y + 0.12, zb);
+          tri(m, tint, A, Bv, C); tri(m, tint, A, C, D);
+        }
+        c = e;
+      }
+    }
+    finish(m, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+  }
+
+  // --- sea (rasterised from the coastline by the build script) and lakes
   const flats = merged();
   if (data.sea) {
     const { x0, z0, cell, runs } = data.sea, c = new THREE.Color(0x2f8fbf), y = track.groundY + 0.3;
     for (let i = 0; i < runs.length; i += 3) {
       const za = (z0 + runs[i] * cell) * k, zb = za + cell * k;
       const xa = (x0 + runs[i + 1] * cell) * mx, xb = (x0 + runs[i + 2] * cell) * mx;
-      const A = new THREE.Vector3(xa, y, za), B = new THREE.Vector3(xb, y, za), C = new THREE.Vector3(xb, y, zb), D = new THREE.Vector3(xa, y, zb);
-      tri(flats, c, A, B, C); tri(flats, c, A, C, D);
+      tri(flats, c, V(xa, y, za), V(xb, y, za), V(xb, y, zb)); tri(flats, c, V(xa, y, za), V(xb, y, zb), V(xa, y, zb));
     }
   }
-  const layer = (list, color, lift) => {
-    const c = new THREE.Color(color);
-    for (const f of list) {
-      const r = ring(f);
-      let x = 0, z = 0;
-      for (const v of r) { x += v.x; z += v.y; }
-      flatPoly(flats, r, probe(x / r.length, z / r.length).y + lift, c);
-    }
-  };
-  layer(data.sand || [], 0xdcca95, 0.12);
-  layer(data.water || [], 0x3b93c4, 0.3);
+  const waterC = new THREE.Color(0x3b93c4);
+  for (const f of data.water || []) {
+    const r = ring(f);
+    let x = 0, z = 0;
+    for (const v of r) { x += v.x; z += v.y; }
+    flatPoly(flats, r, probe(x / r.length, z / r.length).y + 0.3, waterC);
+  }
   finish(flats);
 
-  // buildings, extruded to their OSM height (or a guess from levels and type)
-  const walls = merged();
-  const town = [0xe8d9bd, 0xdcc7a6, 0xf0e4d0, 0xcbb894, 0xe6cfae, 0xdfe6ec, 0xcfd8e0].map(h => new THREE.Color(h));
-  const roofC = new THREE.Color(0xa8654a), flatRoof = new THREE.Color(0xb9b4ab), stand = new THREE.Color(0x2b6fd4);
+  // --- buildings: windowed walls to their OSM height, pitched roofs on houses, raked grandstands
+  const walls = merged(), roofs = merged(), stands = merged();
+  const town = [0xe8d9bd, 0xdcc7a6, 0xf0e4d0, 0xcbb894, 0xe6cfae, 0xdfe6ec, 0xcfd8e0, 0xf3efe6].map(h => new THREE.Color(h));
+  const tile = [new THREE.Color(0xa8654a), new THREE.Color(0x8e4f3a), new THREE.Color(0x5f646b)];
+  const flatRoof = [new THREE.Color(0xb9b4ab), new THREE.Color(0xa7a49e), new THREE.Color(0xc6c2ba)];
+  const seats = [0x2b6fd4, 0xd44b3f, 0xf2c400, 0x36b06a, 0xe8e8ea].map(h => new THREE.Color(h));
+  const standWall = new THREE.Color(0x9aa3ad);
   for (const b of data.b || []) {
-    const r = ring(b, 2);
-    let lo = Infinity, hi = -Infinity, ok = true;
-    for (const v of r) {
-      const q = probe(v.x, v.y);
-      if (q.clear < 1) { ok = false; break; }   // estimated widths can put a pit building on the road
-      lo = Math.min(lo, q.y); hi = Math.max(hi, q.y);
-    }
-    if (!ok) continue;
-    const y0 = lo - 1, y1 = hi + b[0];         // sunk into slopes rather than floating on them
-    const wc = b[1] ? stand : town[(rand() * town.length) | 0];
-    for (let i = 0; i < r.length; i++) {
-      const a = r[i], c = r[(i + 1) % r.length];
-      const A = new THREE.Vector3(a.x, y0, a.y), B = new THREE.Vector3(c.x, y0, c.y);
-      const C = new THREE.Vector3(c.x, y1, c.y), D = new THREE.Vector3(a.x, y1, a.y);
-      tri(walls, wc, A, B, C); tri(walls, wc, A, C, D);
-    }
-    flatPoly(walls, r, y1, b[0] <= 7 ? roofC : flatRoof);
-  }
-  finish(walls);
+    const r = ring(b, 2), h = b[0], grand = b[1] & 1, pitched = b[1] & 2, minH = b[1] >> 3;
+    const qs = r.map(v => probe(v.x, v.y));
+    if (minH < 5 && crossesTrack(r)) continue;  // a footbridge high enough to clear the cars may span the road
+    const lo = Math.min(...qs.map(q => q.y)), hi = Math.max(...qs.map(q => q.y));
+    // sunk into slopes rather than floating on them; raised decks start at their underside
+    const y0 = minH ? hi + minH : lo - 1;
 
-  // woods and scrub: trees scattered inside each polygon, kept off the circuit
+    if (grand) {
+      // seating rises away from the track: low front edge, high back edge
+      const cl = qs.map(q => q.clear), c0 = Math.min(...cl), c1 = Math.max(...cl);
+      const top = r.map((v, i) => hi + 1.5 + Math.max(h - 1.5, 3) * (c1 - c0 > 1 ? (cl[i] - c0) / (c1 - c0) : 1));
+      for (let i = 0; i < r.length; i++) {
+        const a = r[i], c = r[(i + 1) % r.length], j = (i + 1) % r.length;
+        tri(stands, standWall, V(a.x, y0, a.y), V(c.x, y0, c.y), V(c.x, top[j], c.y));
+        tri(stands, standWall, V(a.x, y0, a.y), V(c.x, top[j], c.y), V(a.x, top[i], a.y));
+      }
+      flatPoly(stands, r, (v, i) => top[i], seats[(rand() * seats.length) | 0]);
+      continue;
+    }
+
+    const y1 = hi + h, wc = town[(rand() * town.length) | 0];
+    if (minH) flatPoly(roofs, r, y0, flatRoof[0]);   // the underside, seen from the road
+    let u = 0;
+    for (let i = 0; i < r.length; i++) {
+      const a = r[i], c = r[(i + 1) % r.length], len = a.distanceTo(c);
+      // one window bay per ~3.6 m of wall, one storey per 3.2 m from the ground up
+      const ua = u / 3.6, ub = (u + len) / 3.6, va = (y0 - lo) / 3.2, vb = (y1 - lo) / 3.2;
+      tri(walls, wc, V(a.x, y0, a.y), V(c.x, y0, c.y), V(c.x, y1, c.y)); walls.uv.push(ua, va, ub, va, ub, vb);
+      tri(walls, wc, V(a.x, y0, a.y), V(c.x, y1, c.y), V(a.x, y1, a.y)); walls.uv.push(ua, va, ub, vb, ua, vb);
+      u += len;
+    }
+    if (pitched) {
+      let cx = 0, cz = 0;
+      for (const v of r) { cx += v.x; cz += v.y; }
+      cx /= r.length; cz /= r.length;
+      const ridge = THREE.MathUtils.clamp(Math.sqrt(Math.abs(THREE.ShapeUtils.area(r))) * 0.3, 1.5, 5);
+      const apex = V(cx, y1 + ridge, cz), rc = tile[(rand() * tile.length) | 0];
+      for (let i = 0; i < r.length; i++) {
+        const a = r[i], c = r[(i + 1) % r.length];
+        tri(roofs, rc, V(a.x, y1, a.y), V(c.x, y1, c.y), apex);
+      }
+    } else flatPoly(roofs, r, y1, flatRoof[(rand() * flatRoof.length) | 0]);
+  }
+  const winTex = windowTexture();
+  finish(walls, winTex ? { map: winTex } : {});
+  finish(roofs);
+  finish(stands);
+
+  // --- woods and scrub: trees scattered inside each polygon, kept off the circuit
   const plant = (list, perM2, cap) => {
     const areas = list.map(f => Math.abs(THREE.ShapeUtils.area(ring(f))));
     const total = areas.reduce((a, b) => a + b, 0);
@@ -220,34 +334,69 @@ function addRealSurroundings(g, track, data, rand) {
         if (!inside(r, x, z)) continue;
         const q = probe(x, z);
         if (q.clear < 10) continue;
-        spots.push(new THREE.Vector3(x, q.y, z)); got++;
+        spots.push(V(x, q.y, z)); got++;
       }
     });
     return spots;
   };
   const trees = plant(data.wood || [], 1 / 90, 14000);
-  if (trees.length) {
-    const N = trees.length;
+  // individually mapped trees and tree rows (avenues, hedgerows, paddock trees)
+  const singles = [];
+  for (let i = 0; i < (data.trees || []).length; i += 2) {
+    const x = data.trees[i] * mx, z = data.trees[i + 1] * k, q = probe(x, z);
+    if (q.clear > 3) singles.push(V(x, q.y, z));
+  }
+  const N = trees.length + singles.length;
+  if (N) {
     const trunk = instanced(new THREE.CylinderGeometry(0.32, 0.5, 1, 5), lam(0x5b4632), N);
     const pine = instanced(new THREE.ConeGeometry(1, 1, 7, 2), lam(0x2c6f33), N);
     const broad = instanced(new THREE.IcosahedronGeometry(1, 1), lam(0x3f9440), N);
-    for (const b of trees) {
-      const h = 9 + rand() * 12, w = h * (0.3 + rand() * 0.16);
-      place(trunk, new THREE.Vector3(b.x, b.y + h * 0.2, b.z), new THREE.Vector3(1, h * 0.4, 1), 0);
-      if (rand() < 0.5) place(pine, new THREE.Vector3(b.x, b.y + h * 0.66, b.z), new THREE.Vector3(w, h, w), rand() * 6.28);
-      else place(broad, new THREE.Vector3(b.x, b.y + h * 0.72, b.z), new THREE.Vector3(w * 1.5, w * 1.35, w * 1.5), rand() * 6.28);
-    }
-    g.add(trunk); g.add(pine); g.add(broad);
+    const broad2 = instanced(new THREE.IcosahedronGeometry(1, 1), lam(0x5aa84a), N);
+    const grow = (b, h, kind) => {
+      const w = h * (0.3 + rand() * 0.16);
+      place(trunk, V(b.x, b.y + h * 0.2, b.z), V(1, h * 0.4, 1), 0);
+      if (kind < 0.45) place(pine, V(b.x, b.y + h * 0.66, b.z), V(w, h, w), rand() * 6.28);
+      else place(kind < 0.75 ? broad : broad2, V(b.x, b.y + h * 0.72, b.z), V(w * 1.5, w * 1.35, w * 1.5), rand() * 6.28);
+    };
+    for (const b of trees) grow(b, 9 + rand() * 12, rand());
+    for (const b of singles) grow(b, 7 + rand() * 7, 0.45 + rand() * 0.55);
+    g.add(trunk); g.add(pine); g.add(broad); g.add(broad2);
   }
   const shrubs = plant(data.scrub || [], 1 / 60, 3000);
   if (shrubs.length) {
     const bush = instanced(new THREE.IcosahedronGeometry(1, 1), lam(0x6f8f45), shrubs.length);
     for (const b of shrubs) {
       const s = 0.8 + rand() * 1.4;
-      place(bush, new THREE.Vector3(b.x, b.y + s * 0.4, b.z), new THREE.Vector3(s * 1.5, s, s * 1.5), rand() * 6.28);
+      place(bush, V(b.x, b.y + s * 0.4, b.z), V(s * 1.5, s, s * 1.5), rand() * 6.28);
     }
     g.add(bush);
   }
+
+  // --- fences, walls, hedges and guard rails, in pieces of at most 8 m so they follow the ground
+  const KIND = [
+    { color: 0x8d949b, h: 2.0, t: 0.08 },   // fence
+    { color: 0xc9bca3, h: 2.2, t: 0.45 },   // wall
+    { color: 0x3f7a35, h: 1.7, t: 1.2 },    // hedge
+    { color: 0xb8bec6, h: 0.8, t: 0.25 },   // guard rail
+  ];
+  const pieces = KIND.map(() => []);
+  for (const b of data.barriers || []) {
+    const r = ring(b, 1), spec = KIND[b[0]];
+    for (let i = 1; i < r.length; i++) {
+      const a = r[i - 1], c = r[i], len = a.distanceTo(c), n = Math.ceil(len / 8);
+      for (let s = 0; s < n; s++) {
+        const x = a.x + (c.x - a.x) * (s + 0.5) / n, z = a.y + (c.y - a.y) * (s + 0.5) / n, q = probe(x, z);
+        if (q.clear < 0.5) continue;   // the circuit has its own barriers
+        pieces[b[0]].push([V(x, q.y + spec.h / 2, z), V(spec.t, spec.h, len / n + 0.05), Math.atan2(c.x - a.x, c.y - a.y)]);
+      }
+    }
+  }
+  pieces.forEach((list, i) => {
+    if (!list.length) return;
+    const m = instanced(new THREE.BoxGeometry(1, 1, 1), lam(KIND[i].color), list.length);
+    for (const [p, s, yaw] of list) place(m, p, s, yaw);
+    g.add(m);
+  });
 }
 
 // --- backdrop ---------------------------------------------------------------

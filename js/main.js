@@ -41,8 +41,42 @@ addEventListener('blur', () => { input.up = input.down = input.left = input.righ
 
 // Gamepad (PS4/PS5/Xbox via the browser's standard mapping): R2 throttle,
 // L2 brake, left stick steer, Triangle reset, Options pause. Polled per frame.
-// ponytail: driving only - menus still need mouse/keyboard.
-let padPrev = [];
+// In menus: d-pad / left stick moves between buttons, Cross presses, Circle goes back.
+let padPrev = [], navHeld = '', navNext = 0;
+
+// Every visible control outside the in-race HUD. Menus are plain buttons, so
+// moving focus spatially between them covers every screen without per-screen code.
+function menuControls() {
+  return [...document.querySelectorAll('button, input[type=range]')]
+    .filter(el => !el.disabled && el.offsetParent !== null && !el.closest('#hud'));
+}
+
+function padNavigate(dir) {
+  const els = menuControls();
+  if (!els.length) return;
+  const cur = document.activeElement;
+  if (cur?.type === 'range' && (dir === 'left' || dir === 'right')) {
+    cur.value = +cur.value + (dir === 'right' ? 5 : -5);
+    cur.dispatchEvent(new Event('input', { bubbles: true }));
+    cur.dispatchEvent(new Event('change', { bubbles: true }));
+    return;
+  }
+  const a = cur.getBoundingClientRect(), ax = a.x + a.width / 2, ay = a.y + a.height / 2;
+  const [vx, vy] = { left: [-1, 0], right: [1, 0], up: [0, -1], down: [0, 1] }[dir];
+  let best = null, bestScore = Infinity;
+  for (const el of els) {
+    if (el === cur) continue;
+    const r = el.getBoundingClientRect(), dx = r.x + r.width / 2 - ax, dy = r.y + r.height / 2 - ay;
+    const along = dx * vx + dy * vy;
+    if (along <= 1) continue;
+    const score = along + Math.abs(dx * vy + dy * vx) * 2;   // prefer straight ahead over diagonal
+    if (score < bestScore) { bestScore = score; best = el; }
+  }
+  best?.focus();
+  best?.scrollIntoView({ block: 'nearest' });
+}
+
+
 function pollPad() {
   input.pad = null;
   const gp = [...(navigator.getGamepads?.() || [])].find(g => g && g.mapping === 'standard');
@@ -58,6 +92,26 @@ function pollPad() {
   const edge = (i) => b[i]?.pressed && !padPrev[i];
   if (edge(9)) togglePause();
   if (edge(3) && app.session) input.reset = true;
+
+  // menus: only while something other than the race is on screen
+  const driving = app.session && !app.session.paused && !menuControls().length;
+  if (!driving) {
+    const ly = gp.axes[1] || 0;
+    const dir = b[12]?.pressed || ly < -0.6 ? 'up' : b[13]?.pressed || ly > 0.6 ? 'down'
+      : b[14]?.pressed || x < -0.6 ? 'left' : b[15]?.pressed || x > 0.6 ? 'right' : '';
+    const now = performance.now();
+    // a new screen replaced the focused button: land on its selected card, or its first control
+    const els = menuControls();
+    if (els.length && !els.includes(document.activeElement)) (els.find(e => e.classList.contains('sel')) || els[0]).focus();
+    // one step per press, then auto-repeat while held
+    if (dir && (dir !== navHeld || now > navNext)) { padNavigate(dir); navNext = now + (dir === navHeld ? 140 : 380); }
+    navHeld = dir;
+    if (edge(0) && menuControls().includes(document.activeElement)) document.activeElement.click();
+    if (edge(1)) {
+      if (app.session?.paused) togglePause();
+      else menuControls().find(el => el.dataset.a === 'back')?.click();
+    }
+  }
   padPrev = b.map(v => v.pressed);
 }
 

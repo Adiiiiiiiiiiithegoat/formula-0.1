@@ -59,6 +59,8 @@ export class Session {
         this.player.yaw = Math.atan2(T.tan[i].x, T.tan[i].z);
         this.player.vel.set(0, 0, 0);
         this.player.hint = i;
+        this.player.prevProgress = null;
+        this.lapValid = false;   // a teleport is never a lap
         this.debugView = { kmh };
         this.player.update(0, { throttle: 0, brake: 0, steer: 0 }, true);
         this.snapCamera();
@@ -99,6 +101,7 @@ export class Session {
     this.lapValid = true;
     this.lastLapTime = null;
     this.bestLapTime = store.bestLaps[this.track.def.id] ?? null;
+    this.lapFloor = estimateLapTime(this.track, 1, true);
     this.startingBest = this.bestLapTime;   // PB as it stood before this session
     this.sessionBest = null;
     this.bestTrace = (store.bestTraces && store.bestTraces[this.track.def.id]) || null;
@@ -195,6 +198,7 @@ export class Session {
     }
     if (rawInput.reset) {
       this.player.resetToLine();
+      this.player.prevProgress = null;
       this.lapValid = false;
       rawInput.reset = false;
     }
@@ -330,11 +334,23 @@ export class Session {
     this.scene.add(this.ghostMesh);
   }
 
+  // A lap only counts if it was actually driven: no shortcut, no reversing over
+  // the line, no reset, and never all four wheels past the white line.
+  invalidateLap(why) {
+    if (!this.lapValid || this.lapStart == null) return;
+    this.lapValid = false;
+    this.flash(why + ' — LAP INVALID', 2.2);
+  }
+
   updateTiming(dt) {
     const p = this.player, T = this.track;
+    if (p.cut) { p.cut = false; this.invalidateLap('SHORTCUT'); }
+    // the car is ~2 m wide: past halfWidth + 1 m every wheel is off the tarmac
+    if (p.frameInfo && Math.abs(p.frameInfo.offset) > T.halfWidth + 1) this.invalidateLap('TRACK LIMITS');
     if (p.justCrossedLine) {
       p.justCrossedLine = false;
-      if (this.lapStart != null && this.lapValid) {
+      // the physics limit (100% grip, perfect line) is a hard floor: anything quicker is a glitch
+      if (this.lapStart != null && this.lapValid && this.time - this.lapStart > this.lapFloor) {
         const t = this.time - this.lapStart;
         this.lastLapTime = t;
         if (this.sessionBest == null || t < this.sessionBest) this.sessionBest = t;
@@ -505,6 +521,7 @@ export class Session {
     if (this.wrongWay > 1) this.flash('WRONG WAY', 0.3);
     if (this.wrongWay > 5) {
       p.resetToLine();
+      p.prevProgress = null;
       this.lapValid = false;
       this.wrongWay = 0;
       this.flash('RESET: WRONG WAY', 2);

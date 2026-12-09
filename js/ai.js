@@ -200,9 +200,12 @@ export class AIDriver {
 
 // Quasi-static lap-time estimate along the racing line for a given pace.
 // Used to generate AI qualifying times that match how the AI actually drives.
-export function estimateLapTime(track, pace) {
+// With `limit`, the car at 100% of its grip and braking: the fastest lap the
+// physics allows, used to reject impossible lap records.
+export function estimateLapTime(track, pace, limit = false) {
   const n = track.n;
-  const grip = P.gripOn * pace * GRIP_MARGIN;
+  const gm = limit ? 1 : GRIP_MARGIN, bm = limit ? 1 : BRAKE_MARGIN;
+  const grip = P.gripOn * pace * gm;
   const top = TOP * Math.min(1, pace + 0.03);
   const ds = new Float32Array(n);
   for (let i = 0; i < n; i++) ds[i] = track.line[i].distanceTo(track.line[(i + 1) % n]);
@@ -212,7 +215,7 @@ export function estimateLapTime(track, pace) {
   for (let pass = 0; pass < 2; pass++) {
     for (let k = n - 1; k >= 0; k--) {       // braking limit
       const i = k, j = (i + 1) % n;
-      v[i] = Math.min(v[i], Math.sqrt(v[j] * v[j] + 2 * brakeDecel(v[j]) * pace * BRAKE_MARGIN * ds[i]));
+      v[i] = Math.min(v[i], Math.sqrt(v[j] * v[j] + 2 * brakeDecel(v[j]) * pace * bm * ds[i]));
     }
     for (let k = 0; k < n; k++) {            // traction limit
       const i = k, h = (i - 1 + n) % n;
@@ -224,5 +227,5 @@ export function estimateLapTime(track, pace) {
   for (let i = 0; i < n; i++) t += ds[i] / Math.max(4, (v[i] + v[(i + 1) % n]) / 2);
   // The quasi-static pass is ~1.1% optimistic against what the AI actually laps
   // in; calibrated against the headless sim so grid times match race pace.
-  return t * 1.011;
+  return limit ? t : t * 1.011;
 }

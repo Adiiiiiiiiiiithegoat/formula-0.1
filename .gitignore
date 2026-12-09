@@ -10,3 +10,4 @@ package.json
 
 .vercel
 .env*
+.cache/

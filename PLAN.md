@@ -15,8 +15,9 @@
 
 ## Feedback round
 - [x] PS4/PS5 controller support for driving (R2/L2/stick, Triangle reset, Options pause)
-- [ ] Test the controller on a real pad, then commit
-- [ ] Controller navigation in menus
+- [x] Test the controller on a real pad, then commit
+- [x] Controller navigation in menus (d-pad/stick, Cross select, Circle back)
+- [x] Lap validity: track limits, shortcuts, reversing over the line, physics-floor check; old records dropped
 - [x] Real banking: Zandvoort Hugenholtz 19° and Arie Luyendijk 18°, in mesh and physics
 - [x] Car pitches and rolls with gradient and banking
 - [x] Eau Rouge/Raidillon steepened to a real ~17% (SRTM flattened it to 12%)
@@ -38,6 +39,11 @@
 - [x] Render them in scenery.js, themed props as fallback
 - [x] Node check: no buildings on the road, track not in the sea
 - [x] Build data for all seven circuits
+- [x] Ground cover: roads, car parks, fields, parks, gravel, paths on a 4 m grid
+- [x] Windowed buildings, pitched house roofs, raked grandstands, footbridges over the track
+- [x] Mapped trees, tree rows, hedges, fences, walls, guard rails
+- [x] Drop buildings whose edges cross the road (Silverstone wall)
+- [ ] Real terrain heightmap (Monaco's bare banks, buildings on slopes)
 - [ ] Look at each circuit in the browser and tune colours/density
 
 ## Release

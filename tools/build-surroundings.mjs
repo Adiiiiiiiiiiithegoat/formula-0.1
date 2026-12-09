@@ -6,7 +6,7 @@
 // tracks.js stores circuits in local metres (x = -east, z = north) without the
 // origin it was projected from, so that origin is recovered here by fitting the
 // source OSM trace (bacinger/f1-circuits) onto the stored points.
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { TRACKS } from '../js/tracks.js';
 
 const SRC = {
@@ -122,22 +122,108 @@ function stitch(ways) {
 
 function heightOf(tags) {
   const h = parseFloat(tags.height);
-  if (h > 0) return Math.min(h, 200);
   const lv = parseFloat(tags['building:levels']);
+  // a height far beyond the storey count is usually a mast or roof feature (the
+  // Silverstone Wing is 3 storeys tagged 30 m): trust the storeys
+  if (h > 0 && lv > 0 && h > lv * 4.5 + 6) return lv * 3.5 + 2;
+  if (h > 0) return Math.min(h, 200);
   if (lv > 0) return Math.min(lv * 3.2 + 1, 200);
   if (tags.building === 'grandstand') return 10;
   if (/^(house|detached|garage|garages|shed|hut|cabin|roof|carport)$/.test(tags.building)) return 6;
   return 9;
 }
 
+// Ground cover classes, painted onto a raster in this order so later ones win.
+// scenery.js holds the colour for each.
+const LAND = { farmland: 1, grass: 2, residential: 3, industrial: 4, asphalt: 5, road: 6, track: 7, gravel: 8, sand: 9, forest: 10, rock: 11, paved: 12 };
+const ROAD_W = { motorway: 14, trunk: 12, primary: 10, secondary: 8, tertiary: 7, residential: 6, unclassified: 6,
+  living_street: 5, service: 4, motorway_link: 7, trunk_link: 7, primary_link: 7, secondary_link: 6, tertiary_link: 6,
+  pedestrian: 4, track: 3, footway: 2, path: 2, cycleway: 2, bridleway: 2, steps: 2 };
+
+function landClass(t) {
+  if (t.highway && t.area !== 'yes' && !t['area:highway']) return null;          // lines, handled apart
+  if (t['area:highway'] || t.amenity === 'parking' || /^(runway|taxiway|apron)$/.test(t.aeroway)
+      || /^(asphalt|concrete|paved)$/.test(t.surface) || t.highway) return LAND.asphalt;
+  if (t.surface === 'paving_stones' || t.place === 'square') return LAND.paved;
+  if (/^(gravel|fine_gravel|pebblestone)$/.test(t.surface) || t.natural === 'shingle') return LAND.gravel;
+  if (/^(sand|beach|dune)$/.test(t.natural) || t.surface === 'sand') return LAND.sand;
+  if (/^(bare_rock|scree)$/.test(t.natural)) return LAND.rock;
+  if (t.landuse === 'forest' || t.natural === 'wood') return LAND.forest;
+  if (/^(farmland|orchard|vineyard|allotments)$/.test(t.landuse)) return LAND.farmland;
+  if (/^(grass|meadow|recreation_ground|village_green|cemetery)$/.test(t.landuse) || /^(grassland|heath)$/.test(t.natural)
+      || /^(park|pitch|garden|golf_course|playground)$/.test(t.leisure)) return LAND.grass;
+  if (t.landuse === 'residential') return LAND.residential;
+  if (/^(industrial|commercial|retail|construction|railway|garages|brownfield)$/.test(t.landuse)) return LAND.industrial;
+  return null;
+}
+
 function classify(tags) {
   if (tags.building) return 'b';
   if (tags.natural === 'coastline') return 'coast';
-  if (tags.landuse === 'forest' || tags.natural === 'wood') return 'wood';
-  if (tags.natural === 'scrub' || tags.natural === 'heath') return 'scrub';
+  if (tags.natural === 'tree') return 'tree';
+  if (tags.natural === 'tree_row') return 'treerow';
+  if (/^(fence|wall|hedge|guard_rail|retaining_wall|city_wall)$/.test(tags.barrier)) return 'barrier';
+  if (tags.highway && tags.highway !== 'raceway' && ROAD_W[tags.highway] && tags.area !== 'yes') return 'roadline';
+  if (tags.natural === 'scrub') return 'scrub';
   if (tags.natural === 'water' || tags.landuse === 'reservoir' || tags.landuse === 'basin') return 'water';
-  if (tags.natural === 'sand' || tags.natural === 'beach' || tags.natural === 'dune') return 'sand';
+  const lc = landClass(tags);
+  if (lc) return 'land';
   return null;
+}
+
+// Paint polygons and buffered lines into a class raster (cells of CELL metres).
+const CELL = 4;
+function makeRaster(x0, z0, x1, z1) {
+  const W = Math.ceil((x1 - x0) / CELL), H = Math.ceil((z1 - z0) / CELL), g = new Uint8Array(W * H);
+  return {
+    W, H, g,
+    poly(r, cls) {
+      let lo = Infinity, hi = -Infinity;
+      for (const p of r) { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
+      for (let row = Math.max(0, Math.floor((lo - z0) / CELL)); row <= Math.min(H - 1, Math.floor((hi - z0) / CELL)); row++) {
+        const z = z0 + (row + 0.5) * CELL, xs = [];
+        for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+          const a = r[i], b = r[j];
+          if ((a[1] > z) !== (b[1] > z)) xs.push(a[0] + (z - a[1]) / (b[1] - a[1]) * (b[0] - a[0]));
+        }
+        xs.sort((a, b) => a - b);
+        for (let k = 0; k + 1 < xs.length; k += 2) {
+          const c0 = Math.max(0, Math.round((xs[k] - x0) / CELL)), c1 = Math.min(W, Math.round((xs[k + 1] - x0) / CELL));
+          g.fill(cls, row * W + c0, row * W + Math.max(c0, c1));
+        }
+      }
+    },
+    line(l, width, cls) {
+      const h = width / 2;
+      for (let i = 1; i < l.length; i++) {
+        const [a, b] = [l[i - 1], l[i]];
+        const dx = b[0] - a[0], dz = b[1] - a[1], L2 = dx * dx + dz * dz || 1e-9;
+        const ca = Math.max(0, Math.floor((Math.min(a[0], b[0]) - h - x0) / CELL)), cb = Math.min(W - 1, Math.floor((Math.max(a[0], b[0]) + h - x0) / CELL));
+        const ra = Math.max(0, Math.floor((Math.min(a[1], b[1]) - h - z0) / CELL)), rb = Math.min(H - 1, Math.floor((Math.max(a[1], b[1]) + h - z0) / CELL));
+        for (let row = ra; row <= rb; row++) for (let c = ca; c <= cb; c++) {
+          const px = x0 + (c + 0.5) * CELL, pz = z0 + (row + 0.5) * CELL;
+          const t = Math.max(0, Math.min(1, ((px - a[0]) * dx + (pz - a[1]) * dz) / L2));
+          // a road narrower than a cell still paints a continuous one-cell line
+          if ((a[0] + t * dx - px) ** 2 + (a[1] + t * dz - pz) ** 2 <= Math.max(h, CELL * 0.55) ** 2) g[row * W + c] = cls;
+        }
+      }
+    },
+    // [row, colStart, colEnd, class] per run of one class
+    runs() {
+      const out = [];
+      for (let row = 0; row < H; row++) {
+        let c = 0;
+        while (c < W) {
+          const v = g[row * W + c];
+          let e = c + 1;
+          while (e < W && g[row * W + e] === v) e++;
+          if (v) out.push(row, c, e, v);
+          c = e;
+        }
+      }
+      return out;
+    },
+  };
 }
 
 async function build(def) {
@@ -148,36 +234,86 @@ async function build(def) {
   x0 -= MARGIN; x1 += MARGIN; z0 -= MARGIN; z1 += MARGIN;
   const [la0, lo0] = P.inv(x0, z0), [la1, lo1] = P.inv(x1, z1);
   const bb = `${Math.min(la0, la1)},${Math.min(lo0, lo1)},${Math.max(la0, la1)},${Math.max(lo0, lo1)}`;
-  const q = `[out:json][timeout:180];(
+  const q = `[out:json][timeout:240];(
     nwr["building"](${bb});
-    nwr["landuse"~"^(forest|reservoir|basin)$"](${bb});
-    nwr["natural"~"^(wood|scrub|heath|water|sand|beach|dune)$"](${bb});
-    way["natural"="coastline"](${bb});
+    nwr["landuse"](${bb});
+    nwr["natural"](${bb});
+    nwr["leisure"~"^(park|pitch|garden|golf_course|playground)$"](${bb});
+    nwr["amenity"="parking"](${bb});
+    way["highway"](${bb});
+    way["area:highway"](${bb});
+    nwr["aeroway"~"^(runway|taxiway|apron)$"](${bb});
+    nwr["surface"]["area"="yes"](${bb});
+    nwr["place"="square"](${bb});
+    way["barrier"~"^(fence|wall|hedge|guard_rail|retaining_wall|city_wall)$"](${bb});
   );out geom;`;
-  const osm = await getJSON(OVERPASS, q);
-  if (osm.remark) console.log("  overpass:", osm.remark);
-  console.log("  bbox", bb, "elements", osm.elements.length);
+  // raw responses are cached so the renderer can be retuned without hammering Overpass
+  const cache = `.cache/overpass-${def.id}.json`;
+  let osm;
+  if (existsSync(cache)) osm = JSON.parse(readFileSync(cache, 'utf8'));
+  else { osm = await getJSON(OVERPASS, q); mkdirSync('.cache', { recursive: true }); writeFileSync(cache, JSON.stringify(osm)); }
+  if (osm.remark) console.log('  overpass:', osm.remark);
 
-  const out = { b: [], wood: [], scrub: [], water: [], sand: [], sea: null };
-  const coast = [];
+  const out = { b: [], wood: [], scrub: [], water: [], trees: [], barriers: [], land: null, sea: null };
+  const coast = [], R = makeRaster(x0, z0, x1, z1);
+  const lands = [], roads = [];
   const toXZ = (g) => g.map(p => P.fwd(p.lat, p.lon));
   for (const el of osm.elements) {
-    const kind = classify(el.tags || {});
+    const t = el.tags || {}, kind = classify(t);
     if (!kind) continue;
+    if (kind === 'tree') { if (el.type === 'node') out.trees.push(...flat([P.fwd(el.lat, el.lon)])); continue; }
+    if (!el.geometry && (el.type !== 'relation' || /^(coast|treerow|barrier|roadline)$/.test(kind))) continue;
     if (kind === 'coast') { coast.push(toXZ(el.geometry)); continue; }
+    if (kind === 'treerow') {
+      // a tree every 7 m along the row
+      const l = toXZ(el.geometry);
+      for (let i = 1; i < l.length; i++) {
+        const n = Math.max(1, Math.round(Math.hypot(l[i][0] - l[i - 1][0], l[i][1] - l[i - 1][1]) / 7));
+        for (let k = 0; k < n; k++) out.trees.push(...flat([[l[i - 1][0] + (l[i][0] - l[i - 1][0]) * k / n, l[i - 1][1] + (l[i][1] - l[i - 1][1]) * k / n]]));
+      }
+      continue;
+    }
+    if (kind === 'barrier') {
+      const type = { fence: 0, wall: 1, retaining_wall: 1, city_wall: 1, hedge: 2, guard_rail: 3 }[t.barrier];
+      out.barriers.push([type, ...flat(rdp(toXZ(el.geometry), 0.5))]);
+      continue;
+    }
+    if (kind === 'roadline') {
+      const cls = /^(track|path|bridleway)$/.test(t.highway) && !/^(asphalt|concrete|paved|paving_stones)$/.test(t.surface) ? LAND.track
+        : /^(footway|cycleway|steps|pedestrian)$/.test(t.highway) ? LAND.paved : LAND.road;
+      const lanes = parseFloat(t.lanes);
+      roads.push([toXZ(el.geometry), lanes > 0 ? Math.max(ROAD_W[t.highway], lanes * 3.3) : ROAD_W[t.highway], cls]);
+      continue;
+    }
     let rings = [];
-    if (el.type === 'way' && el.geometry) rings = [el.geometry];
+    if (el.type === 'way') rings = [el.geometry];
     else if (el.type === 'relation') rings = stitch(el.members.filter(m => m.role === 'outer' && m.geometry).map(m => m.geometry));
     for (const g of rings) {
       let r = toXZ(g);
       if (r.length > 3 && r[0][0] === r[r.length - 1][0] && r[0][1] === r[r.length - 1][1]) r.pop();
+      if (kind === 'land') { if (r.length >= 3) lands.push([landClass(t), r, area(r)]); if (landClass(t) !== LAND.forest) continue; }
       r = rdpRing(r, kind === 'b' ? 0.8 : 3);
       if (r.length < 3) continue;
       const A = area(r);
-      if (kind === 'b') { if (A >= 25) out.b.push([Math.round(heightOf(el.tags) * 2) / 2, el.tags.building === 'grandstand' ? 1 : 0, ...flat(r)]); }
+      if (kind === 'b') {
+        if (A < 25) continue;
+        const grand = t.building === 'grandstand' || t.leisure === 'stadium';
+        const pitched = /^(gabled|hipped|pyramidal|half-hipped|gambrel|mansard)$/.test(t['roof:shape'])
+          || (!t['roof:shape'] && /^(house|detached|semidetached_house|terrace|farm|barn|cabin|hut|shed|bungalow|church|chapel)$/.test(t.building));
+        // flags: 1 grandstand, 2 pitched roof, bits 3+ the underside height in metres
+        // (footbridges and overhangs, which may span the track)
+        const minH = Math.min(255, Math.round(parseFloat(t.min_height) || 0));
+        out.b.push([Math.round(heightOf(t) * 2) / 2, (grand ? 1 : 0) | (pitched ? 2 : 0) | (minH << 3), ...flat(r)]);
+      } else if (kind === 'land') { if (A >= 200) out.wood.push(flat(r)); }
       else if (A >= 200) out[kind].push(flat(r));
     }
   }
+  // big areas first so small features painted inside them survive; lines last
+  lands.sort((a, b) => b[2] - a[2]);
+  for (const [cls, r] of lands) R.poly(r, cls);
+  for (const [l, w, cls] of roads.filter(r => r[2] === LAND.track || r[2] === LAND.paved)) R.line(l, w, cls);
+  for (const [l, w, cls] of roads.filter(r => r[2] === LAND.road)) R.line(l, w, cls);
+  out.land = { x0: Math.round(x0 * 100) / 100, z0: Math.round(z0 * 100) / 100, cell: CELL, w: R.W, runs: R.runs() };
 
   // OSM has no sea polygons, only the coastline, drawn with the land on its left.
   // Rasterise: a cell is sea if it lies to the right of the nearest coastline segment.
@@ -210,7 +346,7 @@ async function build(def) {
   mkdirSync('data/surroundings', { recursive: true });
   const json = JSON.stringify(out);
   writeFileSync(`data/surroundings/${def.id}.json`, json);
-  console.log(`  ${out.b.length} buildings, ${out.wood.length} woods, ${out.water.length} water, ${out.sand.length} sand, sea ${out.sea ? out.sea.runs.length / 3 + ' runs' : 'none'}, ${(json.length / 1024).toFixed(0)} KB`);
+  console.log(`  ${out.b.length} buildings, ${out.wood.length} woods, ${out.trees.length / 2} trees, ${out.barriers.length} barriers, ${out.land.runs.length / 4} ground runs, sea ${out.sea ? out.sea.runs.length / 3 + ' runs' : 'none'}, ${(json.length / 1024).toFixed(0)} KB`);
 }
 
 const want = process.argv.slice(2);
