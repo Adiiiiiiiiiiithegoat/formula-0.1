@@ -31,7 +31,7 @@ function place(mesh, pos, scale, rotY) {
   mesh.setMatrixAt(mesh.count++, TMP.matrix);
 }
 
-export function buildScenery(track) {
+export function buildScenery(track, data = null) {
   const def = track.def;
   const g = new THREE.Group();
   const rand = rng(hash(def.id));
@@ -48,7 +48,8 @@ export function buildScenery(track) {
 
   const ground = new THREE.Mesh(new THREE.PlaneGeometry(radius * 9, radius * 9), lam(def.ground));
   ground.rotation.x = -Math.PI / 2;
-  ground.position.set(cx, gy - 0.05, cz);
+  // under real terrain the plane only fills the far distance, so it sits below all of it
+  ground.position.set(cx, track.terrain ? terrainFloor(track) - 3 : gy - 0.05, cz);
   g.add(ground);
 
   // --- candidate prop sites, each sitting exactly on the rendered terrain ---
@@ -91,26 +92,75 @@ export function buildScenery(track) {
     // flat, so it follows the circuit's real elevation range
     let relief = 0;
     for (const p of track.pos) relief = Math.max(relief, p.y);
-    if (relief > 25 && theme !== 'city' && theme !== 'marina') addMountains(g, rand, cx, cz, radius, gy);
+    // real elevation brings its own hills; the cone backdrop is only for the generated landscape
+    if (relief > 25 && theme !== 'city' && theme !== 'marina' && !track.terrain) addMountains(g, rand, cx, cz, radius, gy);
   }
-  // The real surroundings from OpenStreetMap (tools/build-surroundings.mjs). They
-  // arrive a moment after the track; the old generated themes are the fallback.
+  // The real surroundings from OpenStreetMap (tools/build-surroundings.mjs), or
+  // generated themed props when a circuit has none.
   const themed = () => {
     if (!free.length) return;
     if (theme === 'forest' || theme === 'grass' || theme === 'hills') addWoodland(g, rand, take, theme, density);
     if (theme === 'dunes') addDunes(g, rand, take, density);
     if (theme === 'city' || theme === 'marina') addTownscape(g, rand, take, theme, cx, cz, radius, gy, density);
   };
-  fetch(`data/surroundings/${def.id}.json`)
-    .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
-    .then(data => addRealSurroundings(g, track, data, rand))
-    .catch(e => { console.warn("surroundings:", e); themed(); });
+  if (data) addRealSurroundings(g, track, data, rand);
+  else themed();
 
   g.add(buildStartArea(track));
   return { group: g, bounds: { cx, cz, radius, groundY: gy } };
 }
 
 // --- real surroundings (OpenStreetMap) ---------------------------------------
+
+function terrainFloor(track) {
+  let lo = Infinity;
+  for (const g of [track.terrain.fine, track.terrain.coarse]) for (const v of g.h16) lo = Math.min(lo, v);
+  return lo / 10 * track.ys;
+}
+
+// The real ground beyond the track's own apron, as two height-field meshes: a fine
+// 20 m grid around the circuit and a coarse one out past the fog. Inside the apron
+// the mesh tucks just under it, so the track's own terrain shows and they meet
+// where the apron hands over.
+function addTerrainMeshes(g, track, probe, color) {
+  const k = track.sc, mx = track.mx * k;
+  const fine = track.terrain.fine;
+  const fx0 = fine.x0 * mx, fx1 = (fine.x0 + (fine.w - 1) * fine.cell) * mx, fz0 = fine.z0 * k, fz1 = (fine.z0 + (fine.h - 1) * fine.cell) * k;
+  const base = new THREE.Color(color), rock = new THREE.Color(0x8a8272), tmp = new THREE.Color();
+  for (const grid of [track.terrain.fine, track.terrain.coarse]) {
+    const { x0, z0, cell, w, h, h16 } = grid, isFine = grid === fine;
+    const pos = new Float32Array(w * h * 3), col = new Float32Array(w * h * 3);
+    for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
+      const i = r * w + c, x = (x0 + c * cell) * mx, z = (z0 + r * cell) * k;
+      let y = h16[i] / 10 * track.ys;
+      if (isFine) {
+        const q = probe(x, z);
+        if (q.near) y = q.y - (q.clear <= 0 ? 3 : 0.6);   // under the road and apron
+      } else if (x > Math.min(fx0, fx1) + cell && x < Math.max(fx0, fx1) - cell && z > fz0 + cell && z < fz1 - cell) {
+        y -= 6;    // the fine grid covers this; a shallow drop leaves no trench at the seam
+      }
+      pos.set([x, y, z], i * 3);
+      // steep ground shows as bare rock, gentle slopes as grass
+      const right = h16[r * w + Math.min(w - 1, c + 1)], down = h16[Math.min(h - 1, r + 1) * w + c];
+      const slope = Math.hypot(right - h16[i], down - h16[i]) / 10 / cell;
+      tmp.copy(base).lerp(rock, THREE.MathUtils.clamp((slope - 0.35) * 2.5, 0, 1)).multiplyScalar(0.94 + ((i * 2654435761) % 97) / 97 * 0.1);
+      col.set([tmp.r, tmp.g, tmp.b], i * 3);
+    }
+    const idx = [];
+    for (let r = 0; r < h - 1; r++) for (let c = 0; c < w - 1; c++) {
+      const a = r * w + c;
+      idx.push(a, a + w, a + 1, a + 1, a + w, a + w + 1);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    geo.setIndex(idx);
+    const mesh = new THREE.Mesh(geo.toNonIndexed(), new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide }));
+    mesh.geometry.computeVertexNormals();
+    mesh.frustumCulled = false;
+    g.add(mesh);
+  }
+}
 
 // Ground cover classes from tools/build-surroundings.mjs (LAND), index -> colour
 const LAND_COL = [0, 0xc4b870, 0x74ae4a, 0xb3afa4, 0xa5a199, 0x5b5e63, 0x4a4d52, 0xb59f78, 0xcdc3ab, 0xdccb96, 0x41723a, 0x8f8a80, 0xa29f98]
@@ -165,12 +215,17 @@ function addRealSurroundings(g, track, data, rand) {
         }
       }
     }
-    if (best < 0) return FAR;
+    if (best < 0) { const d = track.demAt(x, z); return d == null ? FAR : { clear: 1e9, y: d }; }
     const c = track.pos[best], rt = track.right[best];
     const offset = (x - c.x) * rt.x + (z - c.z) * rt.z;
     const clear = Math.abs(offset) - track.wallDist;
-    return { clear, y: clear <= 0 ? c.y : track.terrainY(clear, best, Math.sign(offset)) };
+    // `near`: on the road or on the track's own apron, rather than open ground
+    if (clear <= 0) return { clear, y: c.y, near: true };
+    if (clear <= track.reach[best]) return { clear, y: track.terrainY(clear, best, Math.sign(offset)), near: true };
+    const d = track.demAt(x, z);
+    return { clear, y: d ?? track.terrainY(clear, best, Math.sign(offset)) };
   };
+  if (track.terrain) addTerrainMeshes(g, track, probe, track.def.ground);
   // A footprint is dropped if any point along its edges is on the circuit: a big
   // rectangle can have every corner clear and still span the road. Also catches
   // pit buildings that the estimated track widths put on the tarmac.
@@ -246,7 +301,8 @@ function addRealSurroundings(g, track, data, rand) {
   // --- sea (rasterised from the coastline by the build script) and lakes
   const flats = merged();
   if (data.sea) {
-    const { x0, z0, cell, runs } = data.sea, c = new THREE.Color(0x2f8fbf), y = track.groundY + 0.3;
+    const { x0, z0, cell, runs } = data.sea, c = new THREE.Color(0x2f8fbf);
+    const y = track.terrain ? track.terrain.seaLevel * track.ys + 0.3 : track.groundY + 0.3;
     for (let i = 0; i < runs.length; i += 3) {
       const za = (z0 + runs[i] * cell) * k, zb = za + cell * k;
       const xa = (x0 + runs[i + 1] * cell) * mx, xb = (x0 + runs[i + 2] * cell) * mx;

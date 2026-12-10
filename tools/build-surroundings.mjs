@@ -7,6 +7,7 @@
 // origin it was projected from, so that origin is recovered here by fitting the
 // source OSM trace (bacinger/f1-circuits) onto the stored points.
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { inflateSync } from 'node:zlib';
 import { TRACKS } from '../js/tracks.js';
 
 const SRC = {
@@ -131,6 +132,91 @@ function heightOf(tags) {
   if (tags.building === 'grandstand') return 10;
   if (/^(house|detached|garage|garages|shed|hut|cabin|roof|carport)$/.test(tags.building)) return 6;
   return 9;
+}
+
+// --- terrain: real elevation from the public Terrarium tiles (AWS Open Data,
+// derived from SRTM and national DEMs), sampled onto a grid in local metres.
+
+// Minimal PNG reader for 8-bit RGB/RGBA, non-interlaced: all the tiles use.
+function readPNG(buf) {
+  let p = 8, w = 0, h = 0, ch = 3;
+  const idat = [];
+  while (p < buf.length) {
+    const len = buf.readUInt32BE(p), type = buf.toString('ascii', p + 4, p + 8), d = buf.subarray(p + 8, p + 8 + len);
+    if (type === 'IHDR') {
+      w = d.readUInt32BE(0); h = d.readUInt32BE(4);
+      if (d[8] !== 8 || d[12] !== 0 || (d[9] !== 2 && d[9] !== 6)) throw new Error('unsupported PNG');
+      ch = d[9] === 6 ? 4 : 3;
+    } else if (type === 'IDAT') idat.push(d);
+    p += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idat)), stride = w * ch, px = new Uint8Array(h * stride);
+  for (let y = 0; y < h; y++) {
+    const f = raw[y * (stride + 1)], src = y * (stride + 1) + 1, row = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= ch ? px[row + x - ch] : 0, b = y ? px[row - stride + x] : 0, c = x >= ch && y ? px[row - stride + x - ch] : 0;
+      let v = raw[src + x];
+      if (f === 1) v += a; else if (f === 2) v += b; else if (f === 3) v += (a + b) >> 1;
+      else if (f === 4) { const q = a + b - c, pa = Math.abs(q - a), pb = Math.abs(q - b), pc = Math.abs(q - c); v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c; }
+      px[row + x] = v;
+    }
+  }
+  return { w, h, ch, px };
+}
+
+const tiles = new Map();
+async function tile(z, x, y) {
+  const key = `${z}/${x}/${y}`;
+  if (tiles.has(key)) return tiles.get(key);
+  const file = `.cache/tiles/${z}-${x}-${y}.png`;
+  if (!existsSync(file)) {
+    const r = await fetch(`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${key}.png`);
+    if (!r.ok) throw new Error(`tile ${key}: HTTP ${r.status}`);
+    mkdirSync('.cache/tiles', { recursive: true });
+    writeFileSync(file, Buffer.from(await r.arrayBuffer()));
+  }
+  const t = readPNG(readFileSync(file));
+  tiles.set(key, t);
+  return t;
+}
+
+// Elevation in metres at (lat, lon), bilinear between tile pixels.
+async function elevation(lat, lon, z) {
+  const n = 2 ** z * 256;
+  const fx = (lon + 180) / 360 * n - 0.5;
+  const fy = (1 - Math.log(Math.tan(lat * Math.PI / 180) + 1 / Math.cos(lat * Math.PI / 180)) / Math.PI) / 2 * n - 0.5;
+  const x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
+  const at = async (px, py) => {
+    const t = await tile(z, Math.floor(px / 256), Math.floor(py / 256));
+    const i = ((py & 255) * t.w + (px & 255)) * t.ch;
+    return t.px[i] * 256 + t.px[i + 1] + t.px[i + 2] / 256 - 32768;
+  };
+  const [a, b, c, d] = [await at(x0, y0), await at(x0 + 1, y0), await at(x0, y0 + 1), await at(x0 + 1, y0 + 1)];
+  return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
+}
+
+// A grid of heights in local metres, packed as base64 Int16 decimetres.
+async function heightGrid(P, x0, z0, x1, z1, cell, zoom, offset) {
+  const w = Math.ceil((x1 - x0) / cell) + 1, h = Math.ceil((z1 - z0) / cell) + 1, a = new Int16Array(w * h);
+  for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
+    const [lat, lon] = P.inv(x0 + c * cell, z0 + r * cell);
+    a[r * w + c] = Math.round(((await elevation(lat, lon, zoom)) + offset) * 10);
+  }
+  return { x0: Math.round(x0), z0: Math.round(z0), cell, w, h, data: Buffer.from(a.buffer).toString('base64') };
+}
+
+async function buildTerrain(def, P, x0, z0, x1, z1) {
+  // tracks.js heights are relative (lowest point 0) and smoothed: shift the DEM
+  // onto them by the median difference along the lap
+  const d = [];
+  for (const [x, y, z] of def.points) { const [lat, lon] = P.inv(x, z); d.push(y - await elevation(lat, lon, 14)); }
+  d.sort((a, b) => a - b);
+  const offset = d[d.length >> 1];
+  const fine = await heightGrid(P, x0, z0, x1, z1, 20, 14, offset);
+  const R = 3500;   // the coarse skirt runs out past the fog, so hills fill the horizon
+  const coarse = await heightGrid(P, x0 - R, z0 - R, x1 + R, z1 + R, 150, 11, offset);
+  console.log(`  terrain: offset ${offset.toFixed(1)} m, fine ${fine.w}x${fine.h}, coarse ${coarse.w}x${coarse.h}`);
+  return { seaLevel: Math.round(offset * 10) / 10, fine, coarse };
 }
 
 // Ground cover classes, painted onto a raster in this order so later ones win.
@@ -343,6 +429,7 @@ async function build(def) {
     }
     out.sea = { x0: Math.round(x0), z0: Math.round(z0), cell: SEA_CELL, runs };
   }
+  out.terrain = await buildTerrain(def, P, x0, z0, x1, z1);
   mkdirSync('data/surroundings', { recursive: true });
   const json = JSON.stringify(out);
   writeFileSync(`data/surroundings/${def.id}.json`, json);

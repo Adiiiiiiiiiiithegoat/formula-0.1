@@ -27,9 +27,9 @@ export class Session {
     this.scene.background = new THREE.Color(cfg.trackDef.sky);
     this.scene.fog = new THREE.Fog(cfg.trackDef.sky, 620, 2900);
 
-    this.track = new Track(cfg.trackDef);
+    this.track = new Track(cfg.trackDef, cfg.surroundings?.terrain);
     this.scene.add(this.track.group);
-    const sc = buildScenery(this.track);
+    const sc = buildScenery(this.track, cfg.surroundings);
     this.scene.add(sc.group);
     this.bounds = sc.bounds;
 

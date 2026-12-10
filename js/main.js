@@ -143,15 +143,28 @@ function buildSession(cfg, hudOpts) {
   ui.hide();
   ui.clearPodiumStyle();
   ui.setLoading(true);
-  // let the spinner paint before the (synchronous, ~60ms) track build
-  setTimeout(() => {
+  // the real surroundings and elevation (data/surroundings) shape the track's own
+  // terrain, so they load first; without them the generated landscape is used
+  loadSurroundings(cfg.trackDef.id).then(surroundings => {
     disposeAll();
-    app.session = new Session(app, cfg);
+    app.session = new Session(app, { ...cfg, surroundings });
     resize();
     ui.setLoading(false);
     ui.setHud(true, { ...(hudOpts || {}), showLineKey: store.settings.racingLine });
     ui.setMinimap(app.session.track);
-  }, 30);
+  });
+}
+
+const surroundingsCache = new Map();
+function loadSurroundings(id) {
+  if (!surroundingsCache.has(id)) {
+    surroundingsCache.set(id, fetch(`data/surroundings/${id}.json`)
+      .then(r => (r.ok ? r.json() : null))
+      .catch(() => null)
+      // let the spinner paint before the synchronous track and scenery build
+      .then(d => new Promise(res => setTimeout(() => res(d), 30))));
+  }
+  return surroundingsCache.get(id);
 }
 
 function disposeAll() {

@@ -109,9 +109,20 @@ function mergeGeoms(list) {
 
 // --- track ------------------------------------------------------------------
 
+// Decode one height grid from data/surroundings (base64 Int16 decimetres).
+function decodeGrid(g) {
+  const bin = typeof atob === 'function' ? atob(g.data) : Buffer.from(g.data, 'base64').toString('binary');
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return { ...g, h16: new Int16Array(bytes.buffer) };
+}
+
 export class Track {
-  constructor(def) {
+  // `terrain` is the real elevation from tools/build-surroundings.mjs, or null
+  // for the generated landscape (a smoothed apron easing onto a flat plane).
+  constructor(def, terrain = null) {
     this.def = def;
+    this.terrain = terrain && { seaLevel: terrain.seaLevel, fine: decodeGrid(terrain.fine), coarse: decodeGrid(terrain.coarse) };
     this.halfWidth = def.halfWidth;
     this.runoff = def.runoff;
     this.wallDist = def.halfWidth + def.runoff;
@@ -130,7 +141,7 @@ export class Track {
     const wantCW = (def.dir || 'cw') === 'cw';
     const mx = ((-area > 0) === wantCW) ? -1 : 1;
     this.direction = wantCW ? 'cw' : 'ccw';
-    this.mx = mx; this.sc = sc;   // scenery.js maps OSM surroundings through the same transform
+    this.mx = mx; this.sc = sc; this.ys = ys;   // scenery.js maps OSM surroundings through the same transform
     const ctrl = def.points.map(p => new THREE.Vector3(p[0] * sc * mx, p[1] * ys, p[2] * sc));
     // Hand corrections where SRTM's 30 m grid flattens a famous climb: between
     // [from, to] lap metres the height is reshaped onto a smootherstep between
@@ -620,6 +631,21 @@ export class Track {
     }
   }
 
+  // Real ground height at world (x, z), or null outside the elevation data.
+  demAt(x, z) {
+    if (!this.terrain) return null;
+    const sx = x / (this.sc * this.mx), sz = z / this.sc;
+    for (const g of [this.terrain.fine, this.terrain.coarse]) {
+      const fc = (sx - g.x0) / g.cell, fr = (sz - g.z0) / g.cell;
+      const c = Math.floor(fc), r = Math.floor(fr);
+      if (c < 0 || r < 0 || c >= g.w - 1 || r >= g.h - 1) continue;
+      const tx = fc - c, tz = fr - r, i = r * g.w + c, H = g.h16;
+      const v = (H[i] * (1 - tx) + H[i + 1] * tx) * (1 - tz) + (H[i + g.w] * (1 - tx) + H[i + g.w + 1] * tx) * tz;
+      return v / 10 * this.ys;
+    }
+    return null;
+  }
+
   // Height of the ground `clear` metres outside the barrier beside sample `i`.
   // Piecewise linear over TERRAIN so the rendered ribbons and the props standing
   // on them agree exactly.
@@ -637,6 +663,13 @@ export class Track {
     const a = d0 * k, b = d1 * k;
     const f = clear >= b ? 1 : (b - a < 1e-4 ? 1 : (clear - a) / (b - a));
     const tl = l0 + (l1 - l0) * f, tg = g0 + (g1 - g0) * f;
+    if (this.terrain) {
+      // with real elevation the apron eases from the barrier foot onto the actual
+      // ground at that spot, so the outer edge meets the terrain mesh exactly
+      const p = this.pos[i], r = this.right[i], d = side * (this.wallDist + clear);
+      const dem = this.demAt(p.x + r.x * d, p.z + r.z * d);
+      if (dem != null) return base + (dem - base) * Math.min(1, tl + tg);
+    }
     return base + (land - base) * tl + (this.groundY - land) * tg;
   }
 

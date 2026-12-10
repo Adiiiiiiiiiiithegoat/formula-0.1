@@ -169,7 +169,11 @@ circuit's projection origin (fitting the source trace back onto `tracks.js`, wit
 buildings with windows at their tagged height or storey count (pitched roofs on
 houses, raked grandstands, footbridges over the track), woods, mapped trees and tree
 rows, fences, walls and hedges, lakes, the sea rasterised from the coastline, and a
-4 m ground-cover grid of roads, car parks, fields, parks, gravel and paths. The result lives in
+4 m ground-cover grid of roads, car parks, fields, parks, gravel and paths. The same script samples **real terrain** from the public
+[Terrarium elevation tiles](https://registry.opendata.aws/terrain-tiles/): a 20 m
+grid around the circuit and a 150 m one out past the fog, shifted onto the
+circuit's own heights by the median difference along the lap. The apron beside
+the track eases onto that ground instead of onto a flat plane. The result lives in
 `data/surroundings/<id>.json`; `node tools/check-surroundings.mjs` checks that no
 building lands on the road. A circuit without that file falls back to generated
 scenery.
@@ -248,6 +252,9 @@ Third-party content that is *not* MIT:
   sampled via [opentopodata.org](https://www.opentopodata.org/).
 - **`data/surroundings/`** — buildings, land cover, water and coastline derived from
   OpenStreetMap via the Overpass API, **ODbL v1.0**, © OpenStreetMap contributors.
+  Elevation from the Terrain Tiles on AWS Open Data (Mapzen/Tilezen), derived from
+  SRTM, GMTED, ETOPO1 and national datasets; see their
+  [attribution](https://github.com/tilezen/joerd/blob/master/docs/attribution.md).
 - **`js/vendor/three.module.js`** — [three.js](https://github.com/mrdoob/three.js)
   r160, MIT, © 2010–2023 three.js authors.
 

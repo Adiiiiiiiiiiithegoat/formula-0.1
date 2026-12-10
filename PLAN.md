@@ -43,7 +43,9 @@
 - [x] Windowed buildings, pitched house roofs, raked grandstands, footbridges over the track
 - [x] Mapped trees, tree rows, hedges, fences, walls, guard rails
 - [x] Drop buildings whose edges cross the road (Silverstone wall)
-- [ ] Real terrain heightmap (Monaco's bare banks, buildings on slopes)
+- [x] Real terrain heightmap: 20 m grid around each circuit + 150 m skirt to the horizon (Terrarium tiles)
+- [x] Track apron blends into the real ground; props, ground cover and sea sit on real heights
+- [ ] Screenshot-check every circuit with the real terrain
 - [ ] Look at each circuit in the browser and tune colours/density
 
 ## Release

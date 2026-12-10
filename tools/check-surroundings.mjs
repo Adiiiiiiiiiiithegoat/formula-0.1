@@ -11,7 +11,7 @@ for (const def of TRACKS) {
   const file = `data/surroundings/${def.id}.json`;
   if (!existsSync(file)) { console.log(`${def.id}: no data`); continue; }
   const d = JSON.parse(readFileSync(file, 'utf8'));
-  const t = new Track(def), k = t.sc, mx = t.mx * k, P = new THREE.Vector3();
+  const t = new Track(def, d.terrain), k = t.sc, mx = t.mx * k, P = new THREE.Vector3();
   let onRoad = 0;
   for (const b of d.b) {
     let x = 0, z = 0, n = 0;
