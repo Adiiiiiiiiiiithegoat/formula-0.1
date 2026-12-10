@@ -124,41 +124,95 @@ function terrainFloor(track) {
 // 20 m grid around the circuit and a coarse one out past the fog. Inside the apron
 // the mesh tucks just under it, so the track's own terrain shows and they meet
 // where the apron hands over.
+//
+// A 20 m triangle with one corner up a hillside and another tucked under the apron
+// slopes straight across the road (La Source at Spa), so every cell that touches
+// the apron is split into 4 m pieces, each corner placed by the same rule.
 function addTerrainMeshes(g, track, probe, color) {
   const k = track.sc, mx = track.mx * k;
-  const fine = track.terrain.fine;
-  const fx0 = fine.x0 * mx, fx1 = (fine.x0 + (fine.w - 1) * fine.cell) * mx, fz0 = fine.z0 * k, fz1 = (fine.z0 + (fine.h - 1) * fine.cell) * k;
   const base = new THREE.Color(color), rock = new THREE.Color(0x8a8272), tmp = new THREE.Color();
-  for (const grid of [track.terrain.fine, track.terrain.coarse]) {
-    const { x0, z0, cell, w, h, h16 } = grid, isFine = grid === fine;
-    const pos = new Float32Array(w * h * 3), col = new Float32Array(w * h * 3);
+  const shade = (x, z, slope) => {
+    const n = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453;
+    return tmp.copy(base).lerp(rock, THREE.MathUtils.clamp((slope - 0.35) * 2.5, 0, 1)).multiplyScalar(0.94 + (n - Math.floor(n)) * 0.1);
+  };
+  const height = (x, z, dem) => {
+    const q = probe(x, z);
+    return q.near ? q.y - (q.clear <= 0 ? 3 : 0.6) : dem ?? q.y;
+  };
+
+  // fine grid
+  {
+    const { x0, z0, cell, w, h, h16 } = track.terrain.fine;
+    const X = (c) => (x0 + c * cell) * mx, Z = (r) => (z0 + r * cell) * k;
+    // near: 1 under the apron, 2 within 30 m of the barrier (a whole cell could span the road)
+    const ys = new Float32Array(w * h), near = new Uint8Array(w * h);
     for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
-      const i = r * w + c, x = (x0 + c * cell) * mx, z = (z0 + r * cell) * k;
-      let y = h16[i] / 10 * track.ys;
-      if (isFine) {
-        const q = probe(x, z);
-        if (q.near) y = q.y - (q.clear <= 0 ? 3 : 0.6);   // under the road and apron
-      } else if (x > Math.min(fx0, fx1) + cell && x < Math.max(fx0, fx1) - cell && z > fz0 + cell && z < fz1 - cell) {
-        y -= 6;    // the fine grid covers this; a shallow drop leaves no trench at the seam
-      }
-      pos.set([x, y, z], i * 3);
-      // steep ground shows as bare rock, gentle slopes as grass
-      const right = h16[r * w + Math.min(w - 1, c + 1)], down = h16[Math.min(h - 1, r + 1) * w + c];
-      const slope = Math.hypot(right - h16[i], down - h16[i]) / 10 / cell;
-      tmp.copy(base).lerp(rock, THREE.MathUtils.clamp((slope - 0.35) * 2.5, 0, 1)).multiplyScalar(0.94 + ((i * 2654435761) % 97) / 97 * 0.1);
-      col.set([tmp.r, tmp.g, tmp.b], i * 3);
+      const i = r * w + c, q = probe(X(c), Z(r));
+      near[i] = q.near ? (q.clear < 30 ? 2 : 1) : 0;
+      ys[i] = q.near ? q.y - (q.clear <= 0 ? 3 : 0.6) : h16[i] / 10 * track.ys;
     }
-    const idx = [];
+    const pos = [], col = [];
+    const quad = (A, B, C, D, slope) => {
+      for (const v of [A, B, C, A, C, D]) {
+        pos.push(v[0], v[1], v[2]);
+        const t = shade(v[0], v[2], slope);
+        col.push(t.r, t.g, t.b);
+      }
+    };
+    const S = 5;   // 20 m / 5 = 4 m pieces next to the track
     for (let r = 0; r < h - 1; r++) for (let c = 0; c < w - 1; c++) {
-      const a = r * w + c;
-      idx.push(a, a + w, a + 1, a + 1, a + w, a + w + 1);
+      const i = r * w + c;
+      const slope = Math.hypot(h16[i + 1] - h16[i], h16[i + w] - h16[i]) / 10 / cell;
+      const n4 = [near[i], near[i + 1], near[i + w], near[i + w + 1]];
+      // whole cells are fine on open ground and deep under a wide apron; split only
+      // where open ground meets the apron, or the road is close
+      if (n4.every(v => v === 0) || n4.every(v => v === 1)) {
+        quad([X(c), ys[i], Z(r)], [X(c), ys[i + w], Z(r + 1)], [X(c + 1), ys[i + w + 1], Z(r + 1)], [X(c + 1), ys[i + 1], Z(r)], slope);
+        continue;
+      }
+      const P = [];
+      for (let a = 0; a <= S; a++) for (let b = 0; b <= S; b++) {
+        const x = X(c + b / S), z = Z(r + a / S);
+        P.push([x, height(x, z, track.demAt(x, z)), z]);
+      }
+      for (let a = 0; a < S; a++) for (let b = 0; b < S; b++) {
+        const j = a * (S + 1) + b;
+        quad(P[j], P[j + S + 1], P[j + S + 2], P[j + 1], slope);
+      }
     }
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    geo.setIndex(idx);
-    const mesh = new THREE.Mesh(geo.toNonIndexed(), new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide }));
-    mesh.geometry.computeVertexNormals();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide }));
+    mesh.frustumCulled = false;
+    g.add(mesh);
+  }
+
+  // coarse skirt: cells lying wholly inside the fine grid are left out, so it can
+  // never reach the circuit (the fine grid runs 700 m past the lap on every side)
+  {
+    const f = track.terrain.fine, { x0, z0, cell, w, h, h16 } = track.terrain.coarse;
+    const fxa = f.x0, fxb = f.x0 + (f.w - 1) * f.cell, fza = f.z0, fzb = f.z0 + (f.h - 1) * f.cell;
+    const inFine = (sx, sz) => sx > fxa && sx < fxb && sz > fza && sz < fzb;
+    const pos = [], col = [];
+    const V = (c, r) => [(x0 + c * cell) * mx, h16[r * w + c] / 10 * track.ys, (z0 + r * cell) * k];
+    for (let r = 0; r < h - 1; r++) for (let c = 0; c < w - 1; c++) {
+      const sxa = x0 + c * cell, sza = z0 + r * cell;
+      if (inFine(sxa, sza) && inFine(sxa + cell, sza) && inFine(sxa, sza + cell) && inFine(sxa + cell, sza + cell)) continue;
+      const i = r * w + c, slope = Math.hypot(h16[i + 1] - h16[i], h16[i + w] - h16[i]) / 10 / cell;
+      const A = V(c, r), B = V(c, r + 1), C = V(c + 1, r + 1), D = V(c + 1, r);
+      for (const v of [A, B, C, A, C, D]) {
+        pos.push(v[0], v[1] - 0.5, v[2]);   // a hair under the fine grid where they overlap
+        const t = shade(v[0], v[2], slope);
+        col.push(t.r, t.g, t.b);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide }));
     mesh.frustumCulled = false;
     g.add(mesh);
   }
@@ -307,8 +361,16 @@ function addRealSurroundings(g, track, data, rand) {
     const y = track.terrain ? track.terrain.seaLevel * track.ys + 0.3 : track.groundY + 0.3;
     for (let i = 0; i < runs.length; i += 3) {
       const za = (z0 + runs[i] * cell) * k, zb = za + cell * k;
-      const xa = (x0 + runs[i + 1] * cell) * mx, xb = (x0 + runs[i + 2] * cell) * mx;
-      tri(flats, c, V(xa, y, za), V(xb, y, za), V(xb, y, zb)); tri(flats, c, V(xa, y, za), V(xb, y, zb), V(xa, y, zb));
+      // cell by cell, so the sea can dip under a quayside road that sits below sea level in the data
+      for (let col = runs[i + 1]; col < runs[i + 2]; col++) {
+        const xa = (x0 + col * cell) * mx, xb = (x0 + (col + 1) * cell) * mx;
+        let yc = y;
+        for (const [px, pz] of [[xa, za], [xb, za], [xa, zb], [xb, zb], [(xa + xb) / 2, (za + zb) / 2]]) {
+          const q = probe(px, pz);
+          if (q.near) yc = Math.min(yc, q.y - 0.6);
+        }
+        tri(flats, c, V(xa, yc, za), V(xb, yc, za), V(xb, yc, zb)); tri(flats, c, V(xa, yc, za), V(xb, yc, zb), V(xa, yc, zb));
+      }
     }
   }
   const waterC = new THREE.Color(0x3b93c4);
