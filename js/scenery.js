@@ -106,7 +106,9 @@ export function buildScenery(track, data = null) {
   if (data) addRealSurroundings(g, track, data, rand);
   else themed();
 
-  g.add(buildStartArea(track));
+  // real circuits already have their mapped grandstands; the generated ones would
+  // stand at track height and poke out of the real hillside
+  g.add(buildStartArea(track, !data));
   return { group: g, bounds: { cx, cz, radius, groundY: gy } };
 }
 
@@ -593,8 +595,14 @@ function addTownscape(g, rand, take, theme, cx, cz, radius, gy, density) {
 
 // Grandstands are swept ALONG the centreline rather than dropped in as one long
 // straight box: a straight box beside a curving pit straight cuts across the road.
-function buildStartArea(track) {
+function buildStartArea(track, withStands = true) {
   const g = new THREE.Group();
+  if (withStands) addStartStands(g, track);
+  addGantry(g, track);
+  return g;
+}
+
+function addStartStands(g, track) {
   const n = track.n;
   const seatCols = [0x2b6fd4, 0xd44b3f, 0xf2c400, 0x36b06a];
   const SEG = 4;                       // centreline samples per stand section
@@ -632,7 +640,9 @@ function buildStartArea(track) {
   }
   tiers.forEach(t => g.add(t));
   g.add(backs); g.add(roofs); g.add(facia); g.add(posts);
+}
 
+function addGantry(g, track) {
   // start gantry over the line
   const gi = track.startIndex;
   const p = track.pos[gi], t = track.tan[gi];
@@ -655,7 +665,6 @@ function buildStartArea(track) {
   boardTrim.position.set(0, 7.0, -0.85);
   gantry.add(boardTrim);
   g.add(gantry);
-  return g;
 }
 
 // Five-light start gantry rig. Returns { group, set(count), off() }.
