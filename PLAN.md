@@ -44,6 +44,7 @@
 - [x] Mapped trees, tree rows, hedges, fences, walls, guard rails
 - [x] Drop buildings whose edges cross the road (Silverstone wall)
 - [x] Real terrain heightmap: 20 m grid around each circuit + 150 m skirt to the horizon (Terrarium tiles)
+- [x] Nothing drawn over road or run-off on any circuit (apron folds, buildings inside barriers, tree canopies), checked by tools/check-surroundings.mjs
 - [x] Track apron blends into the real ground; props, ground cover and sea sit on real heights
 - [ ] Screenshot-check every circuit with the real terrain
 - [ ] Look at each circuit in the browser and tune colours/density

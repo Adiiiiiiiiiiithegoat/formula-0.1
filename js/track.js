@@ -239,15 +239,17 @@ export class Track {
     // run. Built from the same TERRAIN table that grounds every prop, so nothing
     // floats and there is no cliff edge where the apron stops.
     const ringAt = (r, side) => this.pos.map((p, i) => {
-      const clear = TERRAIN[r][0] * (this.reach[i] / TERRAIN_MAX);
+      const clear = TERRAIN[r][0] * (this.reachAt(i, side) / TERRAIN_MAX);
       return new THREE.Vector3().copy(p)
         .addScaledVector(this.right[i], side * (this.wallDist + clear))
         .setY(this.terrainY(clear, i, side));
     });
     for (let r = 0; r < TERRAIN.length - 1; r++) {
       const shade = r === 0 ? this.def.hue : this.def.ground;
-      this.group.add(ribbon(ringAt(r + 1, -1), ringAt(r, -1), shade, 0));
-      this.group.add(ribbon(ringAt(r, 1), ringAt(r + 1, 1), shade, 0));
+      for (const m of [ribbon(ringAt(r + 1, -1), ringAt(r, -1), shade, 0), ribbon(ringAt(r, 1), ringAt(r + 1, 1), shade, 0)]) {
+        m.name = 'apron';
+        this.group.add(m);
+      }
     }
 
     // Runoff: the shoulder between the white line and the barrier. Nothing was
@@ -629,7 +631,36 @@ export class Track {
       for (let d = -12; d <= 12; d++) m = Math.min(m, raw[(i + d + n) % n] + Math.abs(d) * 6);
       this.reach[i] = m;
     }
+    // The 140 m skip above ignores the corner itself, so on the inside of a tight
+    // corner the apron ran past its centre and folded back over the road (the
+    // green slab at La Source once it followed the real hillside). Per side, shrink
+    // until the apron's far edge is no nearer any centreline sample than its own,
+    // and outside every barrier (a chicane's other half).
+    const side = (s) => {
+      const out = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        let c = this.reach[i];
+        for (; c > 1; c *= 0.8) {
+          const o = s * (this.wallDist + c), p = this.pos[i], r = this.right[i];
+          const x = p.x + r.x * o, z = p.z + r.z * o, lim = Math.max(0.97 * Math.abs(o), this.wallDist + 1) ** 2;
+          let ok = true;
+          for (let j = 0; j < n && ok; j++) ok = (this.pos[j].x - x) ** 2 + (this.pos[j].z - z) ** 2 >= lim;
+          if (ok) break;
+        }
+        out[i] = c > 1 ? c : 0;
+      }
+      const sm = new Float32Array(n);   // same taper as above
+      for (let i = 0; i < n; i++) {
+        let m = out[i];
+        for (let d = -12; d <= 12; d++) m = Math.min(m, out[(i + d + n) % n] + Math.abs(d) * 6);
+        sm[i] = m;
+      }
+      return sm;
+    };
+    this.reachL = side(-1); this.reachR = side(1);
   }
+
+  reachAt(i, side) { return side < 0 ? this.reachL[i] : side > 0 ? this.reachR[i] : this.reach[i]; }
 
   // Real ground height at world (x, z), or null outside the elevation data.
   demAt(x, z) {
@@ -656,7 +687,7 @@ export class Track {
     const base = this.pos[i].y - 0.15 + side * this.wallDist * Math.tan(this.bank[i]);
     if (clear <= 0) return base;
     const land = this.land[i];
-    const k = this.reach[i] / TERRAIN_MAX;
+    const k = this.reachAt(i, side) / TERRAIN_MAX;
     let seg = TERRAIN.length - 1;
     for (let t = 1; t < TERRAIN.length; t++) if (clear < TERRAIN[t][0] * k) { seg = t; break; }
     const [d0, l0, g0] = TERRAIN[seg - 1], [d1, l1, g1] = TERRAIN[seg];

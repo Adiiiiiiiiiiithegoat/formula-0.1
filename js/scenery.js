@@ -65,7 +65,7 @@ export function buildScenery(track, data = null) {
     let ds = Math.abs(f.i - track.startIndex);
     ds = Math.min(ds, track.n - ds);
     if (ds < 34 && clear < 62) continue;
-    if (clear > track.reach[f.i] * 1.05) continue;   // out on the flat ground plane
+    if (clear > track.reachAt(f.i, Math.sign(f.offset)) * 1.05) continue;   // out on the flat ground plane
     p.y = track.terrainY(clear, f.i, Math.sign(f.offset));
     free.push({ p, clear });
   }
@@ -137,7 +137,7 @@ function addTerrainMeshes(g, track, probe, color) {
   };
   const height = (x, z, dem) => {
     const q = probe(x, z);
-    return q.near ? q.y - (q.clear <= 0 ? 3 : 0.6) : dem ?? q.y;
+    return q.near ? q.y - (q.clear <= 0 ? 30 : 0.6) : dem ?? q.y;
   };
 
   // fine grid
@@ -149,7 +149,7 @@ function addTerrainMeshes(g, track, probe, color) {
     for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
       const i = r * w + c, q = probe(X(c), Z(r));
       near[i] = q.near ? (q.clear < 30 ? 2 : 1) : 0;
-      ys[i] = q.near ? q.y - (q.clear <= 0 ? 3 : 0.6) : h16[i] / 10 * track.ys;
+      ys[i] = q.near ? q.y - (q.clear <= 0 ? 30 : 0.6) : h16[i] / 10 * track.ys;
     }
     const pos = [], col = [];
     const quad = (A, B, C, D, slope) => {
@@ -186,6 +186,7 @@ function addTerrainMeshes(g, track, probe, color) {
     geo.computeVertexNormals();
     const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide }));
     mesh.frustumCulled = false;
+    mesh.name = 'terrain';
     g.add(mesh);
   }
 
@@ -214,6 +215,7 @@ function addTerrainMeshes(g, track, probe, color) {
     geo.computeVertexNormals();
     const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide }));
     mesh.frustumCulled = false;
+    mesh.name = 'skirt';
     g.add(mesh);
   }
 }
@@ -276,8 +278,8 @@ function addRealSurroundings(g, track, data, rand) {
     const offset = (x - c.x) * rt.x + (z - c.z) * rt.z;
     const clear = Math.abs(offset) - track.wallDist;
     // `near`: on the road or on the track's own apron, rather than open ground
-    if (clear <= 0) return { clear, y: c.y, near: true };
-    if (clear <= track.reach[best]) return { clear, y: track.terrainY(clear, best, Math.sign(offset)), near: true };
+    if (clear <= 0) return { clear, y: c.y, near: true, i: best, side: Math.sign(offset) };
+    if (clear <= track.reachAt(best, Math.sign(offset))) return { clear, y: track.terrainY(clear, best, Math.sign(offset)), near: true, i: best, side: Math.sign(offset) };
     const d = track.demAt(x, z);
     return { clear, y: d ?? track.terrainY(clear, best, Math.sign(offset)) };
   };
@@ -311,7 +313,7 @@ function addRealSurroundings(g, track, data, rand) {
       tri(m, c, V(r[a].x, ys ? ys[a] : y, r[a].y), V(r[b].x, ys ? ys[b] : y, r[b].y), V(r[d].x, ys ? ys[d] : y, r[d].y));
     }
   };
-  const finish = (m, extra = {}) => {
+  const finish = (m, extra = {}, name = "") => {
     if (!m.pos.length) return;
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(m.pos, 3));
@@ -319,6 +321,7 @@ function addRealSurroundings(g, track, data, rand) {
     if (m.uv.length) geo.setAttribute('uv', new THREE.Float32BufferAttribute(m.uv, 2));
     geo.computeVertexNormals();
     const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide, ...extra }));
+    mesh.name = name;
     mesh.frustumCulled = false;
     g.add(mesh);
   };
@@ -351,7 +354,7 @@ function addRealSurroundings(g, track, data, rand) {
         c = e;
       }
     }
-    finish(m, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+    finish(m, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }, "cover");
   }
 
   // --- sea (rasterised from the coastline by the build script) and lakes
@@ -380,7 +383,7 @@ function addRealSurroundings(g, track, data, rand) {
     for (const v of r) { x += v.x; z += v.y; }
     flatPoly(flats, r, probe(x / r.length, z / r.length).y + 0.3, waterC);
   }
-  finish(flats);
+  finish(flats, {}, "water");
 
   // --- buildings: windowed walls to their OSM height, pitched roofs on houses, raked grandstands
   const walls = merged(), roofs = merged(), stands = merged();
@@ -391,8 +394,18 @@ function addRealSurroundings(g, track, data, rand) {
   const standWall = new THREE.Color(0x9aa3ad);
   for (const b of data.b || []) {
     const r = ring(b, 2), h = b[0], grand = b[1] & 1, pitched = b[1] & 2, minH = b[1] >> 3;
+    if (minH < 5) {   // a footbridge high enough to clear the cars may span the road
+      if (crossesTrack(r)) continue;
+      // The run-off widths are estimates, so a pit building or grandstand can land
+      // inside the barrier, where you'd drive through it: push those corners out to it.
+      const area = Math.abs(THREE.ShapeUtils.area(r));
+      for (const v of r) {
+        const q = probe(v.x, v.y);
+        if (q.clear < 1) v.addScaledVector(new THREE.Vector2(track.right[q.i].x, track.right[q.i].z), q.side * (1 - q.clear));
+      }
+      if (Math.abs(THREE.ShapeUtils.area(r)) < area * 0.4 || r.some(v => probe(v.x, v.y).clear < 0.5)) continue;
+    }
     const qs = r.map(v => probe(v.x, v.y));
-    if (minH < 5 && crossesTrack(r)) continue;  // a footbridge high enough to clear the cars may span the road
     const lo = Math.min(...qs.map(q => q.y)), hi = Math.max(...qs.map(q => q.y));
     // sunk into slopes rather than floating on them; raised decks start at their underside
     const y0 = minH ? hi + minH : lo - 1;
@@ -434,9 +447,9 @@ function addRealSurroundings(g, track, data, rand) {
     } else flatPoly(roofs, r, y1, flatRoof[(rand() * flatRoof.length) | 0]);
   }
   const winTex = windowTexture();
-  finish(walls, winTex ? { map: winTex } : {});
-  finish(roofs);
-  finish(stands);
+  finish(walls, winTex ? { map: winTex } : {}, "walls");
+  finish(roofs, {}, "roofs");
+  finish(stands, {}, "stands");
 
   // --- woods and scrub: trees scattered inside each polygon, kept off the circuit
   const plant = (list, perM2, cap) => {
@@ -454,7 +467,8 @@ function addRealSurroundings(g, track, data, rand) {
         if (!inside(r, x, z)) continue;
         const q = probe(x, z);
         if (q.clear < 10) continue;
-        spots.push(V(x, q.y, z)); got++;
+        const s = V(x, q.y, z); s.clear = q.clear;
+        spots.push(s); got++;
       }
     });
     return spots;
@@ -464,7 +478,7 @@ function addRealSurroundings(g, track, data, rand) {
   const singles = [];
   for (let i = 0; i < (data.trees || []).length; i += 2) {
     const x = data.trees[i] * mx, z = data.trees[i + 1] * k, q = probe(x, z);
-    if (q.clear > 3) singles.push(V(x, q.y, z));
+    if (q.clear > 3) { const s = V(x, q.y, z); s.clear = q.clear; singles.push(s); }
   }
   const N = trees.length + singles.length;
   if (N) {
@@ -473,7 +487,7 @@ function addRealSurroundings(g, track, data, rand) {
     const broad = instanced(new THREE.IcosahedronGeometry(1, 1), lam(0x3f9440), N);
     const broad2 = instanced(new THREE.IcosahedronGeometry(1, 1), lam(0x5aa84a), N);
     const grow = (b, h, kind) => {
-      const w = h * (0.3 + rand() * 0.16);
+      const w = Math.min(h * (0.3 + rand() * 0.16), (b.clear - 1) / 1.5);   // canopy stays behind the barrier
       place(trunk, V(b.x, b.y + h * 0.2, b.z), V(1, h * 0.4, 1), 0);
       if (kind < 0.45) place(pine, V(b.x, b.y + h * 0.66, b.z), V(w, h, w), rand() * 6.28);
       else place(kind < 0.75 ? broad : broad2, V(b.x, b.y + h * 0.72, b.z), V(w * 1.5, w * 1.35, w * 1.5), rand() * 6.28);
@@ -506,7 +520,7 @@ function addRealSurroundings(g, track, data, rand) {
       const a = r[i - 1], c = r[i], len = a.distanceTo(c), n = Math.ceil(len / 8);
       for (let s = 0; s < n; s++) {
         const x = a.x + (c.x - a.x) * (s + 0.5) / n, z = a.y + (c.y - a.y) * (s + 0.5) / n, q = probe(x, z);
-        if (q.clear < 0.5) continue;   // the circuit has its own barriers
+        if (q.clear < 4.5) continue;   // the circuit has its own barriers; 4.5 keeps a whole 8 m piece behind them
         pieces[b[0]].push([V(x, q.y + spec.h / 2, z), V(spec.t, spec.h, len / n + 0.05), Math.atan2(c.x - a.x, c.y - a.y)]);
       }
     }
